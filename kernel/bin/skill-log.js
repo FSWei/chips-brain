@@ -158,6 +158,27 @@ withLock(path.join(historyDir, '.skill-log.lock'), () => {
   while (records.length > MUTATIONS_CAP) records.shift();
   writeAtomic(mutPath, JSON.stringify({ version: mut.version || 1, records }, null, '\t'));
   result = `recorded v${entry.v}`;
+
+  // 2026-11-29：技能写入护栏——只记账 + 提示，不硬拦（硬拦要改 DSH 上游包）。
+  try {
+    const brainRoot = process.env.BRAIN_ROOT || path.resolve(root, '..');
+    const rulesRaw = readIf(path.join(brainRoot, '.brain', 'rules.yaml')) || '';
+    const num = (k, d) => { const m = rulesRaw.match(new RegExp(k + ':\\s*(\\d+)')); return m ? Number(m[1]) : d; };
+    const warnCount = num('warn_count_24h', 8);
+    const warnDelta = num('warn_delta_chars', 1500);
+    const dayAgo = Date.now() - 24 * 3600 * 1000;
+    const n24 = versions.filter((v) => Date.parse(v.at) > dayAgo).length;
+    const delta = last && typeof last.chars === 'number' ? entry.chars - last.chars : entry.chars;
+    if (n24 > warnCount || delta > warnDelta) {
+      const auditPath = path.join(brainRoot, '.brain', 'audit.jsonl');
+      fs.mkdirSync(path.dirname(auditPath), { recursive: true });
+      fs.appendFileSync(auditPath, JSON.stringify({
+        ts: new Date().toISOString(), agent: origin, action: 'skill_churn_warn',
+        skill: name, writes_24h: n24, delta_chars: delta, version: entry.v,
+      }) + '\n');
+      result += ` | churn-warn: 24h ${n24} 次 / 本次 +${delta} 字符（建议合并后再写）`;
+    }
+  } catch { /* 记账失败不影响主流程 */ }
 });
 
 console.log(`skill-log: ${name} ${action} → ${result}`);

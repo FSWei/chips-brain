@@ -1,3 +1,4 @@
+# 示例配置：真实项目代号/路径/画像词已替换为占位符
 # agent-brain 写入规则（Hermes 与 DSH 共读，唯一契约）
 # 改了这里，两边同时生效；不要在插件里硬编码这些值。
 # ⚠️ brain.js 在 require 时一次性读入本文件：改完必须重启宿主进程（CLI 每次重读，不受影响）。
@@ -16,6 +17,12 @@ files:
     entry_max: 200
     short_fact_max: 200     # 画像是自包含描述，不要求指针
     writable: true
+  CONTRACT.md:
+    path: memories/CONTRACT.md
+    char_limit: 2000
+    entry_max: 200
+    short_fact_max: 200     # 契约条目是自包含短句，不要求指针
+    writable: true          # 2026-11-29：允许 agent 写（用户拍板）
   SOUL.md:
     path: SOUL.md
     char_limit: 4000
@@ -59,3 +66,85 @@ records:
 limits:
   skill_soft_chars: 15000   # doctor 提示线
   skill_hard_chars: 20000   # 上游作者规范线，doctor 标红
+
+# ── 2026-11-29 新增：对齐 Hermes 原生超限语义 ─────────────────────────
+# Hermes 的 MemoryStore 超限时「拒绝 + 要求同批先删再加」，不替模型淘汰。
+# refuse = 只拒绝；archive = 旧行为（自动 FIFO 淘汰，保留作回滚开关）。
+overflow:
+  policy: refuse
+  stale_archive: false      # 会话结束是否按「14 天未访问」自动归档（false=只记日志，不动条目）
+  protect:                  # 这几个文件即使 policy=archive 也只拒绝，不淘汰
+    - USER.md
+    - CONTRACT.md
+  hint: true                # 错误里给出「还需腾出 N 字符」
+
+# 归档统一到 MIS 的 L2 落点（可检索、可 promote、进周分类）
+archive:
+  dedupe: true
+  files:
+    MEMORY.md: skills/memory-archive/references/archived-entries.md
+    USER.md: skills/user-archive/references/user-entries.md
+    CONTRACT.md: skills/memory-archive/references/archived-entries.md
+  legacy: memories/archive  # 只读历史，不再写入
+
+# 写入路由：判断这条内容该进哪一层。一期 hint：只提示 + 记审计，不硬拒。
+routing:
+  mode: hint                # hint | enforce | off
+  project_codes:
+    - PROJECT_A
+    - PROJECT_B
+    - chitchat
+    - DSH
+    - Hermes
+    - chips
+    - stm32
+    - lidar
+    - PROJECT_C
+  identity_patterns:
+    - IDENTITY_A
+    - IDENTITY_B
+    - IDENTITY_C
+    - IDENTITY_D
+    - CITY_A
+    - SCHOOL_A
+  preference_patterns:
+    - 他会
+    - 用户会
+    - 用户要求
+    - 用户偏好
+    - 不接受
+    - 一律
+    - 必须按
+    - 嫌
+
+# ── 2026-11-29 新增：记忆作用域（项目专属内容不进全局注入）──────────────
+# 全局文件（MEMORY/CONTRACT）只放跨项目事实与契约；项目专属写 scopes/<code>.md。
+# 注入：global + active scope（active 由 BRAIN_SCOPE / scope.json / cwd 解析）。
+scopes:
+  inject: active_plus_global
+  dir: memories/scopes
+  char_limit: 1000
+  entry_max: 200
+  codes:                    # 代号 → 项目根（cwd 前缀匹配用）
+    PROJECT_A: /path/to/project-a
+    PROJECT_B: /path/to/project-b
+    PROJECT_C: /path/to/project-c
+    PROJECT_D: /path/to/project-d
+  leak_patterns:            # 全局文件里命中即拒（写之前挡）
+    - PROJECT_A
+    - PROJECT_B
+    - PROJECT_C
+    - PROJECT_D
+    - PROJECT_E
+    - PROJECT_F
+    - PROJECT_G
+  infra_patterns:           # 跨项目基础设施知识，命中则豁免
+    - gateway
+    - cron
+    - 备份
+    - WSL
+
+# 技能写入护栏：只记账 + 提示（硬拦要 fork DSH 上游包，不做）
+skill_write:
+  warn_count_24h: 8
+  warn_delta_chars: 1500

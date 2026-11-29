@@ -275,6 +275,42 @@ function findDuplicate(content, entriesByTarget, excludeOld = '') {
   return null;
 }
 
+// ---------------------------------------------------------------- 写路由
+// 判断这条内容属于哪一层：memory（索引/环境事实）/ user（长期偏好画像）/ skill（项目细节）。
+// 只给判断，不负责拦截；拦截策略由 brain.js 按 rules.routing.mode 决定。
+function route(text, fileKey, rules) {
+  const cfg = (rules && rules.routing) || {};
+  if (String(cfg.mode || 'off') === 'off') return null;
+  const t = String(text || '').trim();
+  if (!t) return null;
+  const key = String(fileKey || '').replace(/\.md$/, '');
+  // 已经写成索引/指针的，视为已声明归属
+  if (/见\s*skill|详见|see\s+skill|file:/i.test(t)) {
+    return { layer: 'memory', reason: 'pointer', confidence: 1 };
+  }
+  const codes = Array.isArray(cfg.project_codes) ? cfg.project_codes : [];
+  const prefs = Array.isArray(cfg.preference_patterns) ? cfg.preference_patterns : [];
+  const codeHit = codes.find((c) => c && t.includes(c));
+  const prefHits = prefs.filter((p) => p && t.includes(p)).length;
+  const ids = Array.isArray(cfg.identity_patterns) ? cfg.identity_patterns : [];
+  const idHit = ids.some((k) => k && t.includes(k));
+  const detailSig = /[0-9]+\s*(V|mA|A|mm|cm|Hz|℃)\b|[A-Za-z]:\\|\/[a-z0-9_-]+\/|端口|版本|v?\d+\.\d+/.test(t);
+
+  if (codeHit && (detailSig || t.length > 80)) {
+    return { layer: 'skill', reason: 'project_detail', code: codeHit, confidence: 0.7 };
+  }
+  if (!codeHit && idHit && t.length <= 220) {
+    return { layer: 'user', reason: 'identity', confidence: 0.7 };
+  }
+  if (!codeHit && prefHits >= 1 && t.length <= 200) {
+    return { layer: 'contract', reason: 'preference', confidence: 0.6 };
+  }
+  if (!codeHit && /本机|Windows|WSL|Python|Node|bash|cron/i.test(t) && t.length <= 120) {
+    return { layer: 'memory', reason: 'environment', confidence: 0.4 };
+  }
+  return null;
+}
+
 module.exports = {
   checkPolicy,
   findDuplicate,
@@ -287,4 +323,5 @@ module.exports = {
   skillExists,
   hardDomainHits,
   projectPileupHits,
+  route,
 };

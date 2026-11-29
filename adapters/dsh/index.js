@@ -23,9 +23,12 @@ const ROOT = process.env.BRAIN_ROOT
 process.env.BRAIN_AGENT = process.env.BRAIN_AGENT || 'dsh';
 const brain = require(path.join(ROOT, '.brain', 'bin', 'brain.js'));
 
-const FILE_KEY = { memory: 'MEMORY', user: 'USER' };
-const FILE_PATH = { memory: 'memories/MEMORY.md', user: 'memories/USER.md' };
-const LABEL = { memory: '共享记忆（索引）', user: '用户画像' };
+// 2026-11-29：DSH 的「user」槽位在本宿主语义里就是协作契约 —— 上游 memory 工具只允许
+// memory|user 两个 target（@lmzhen/dsh-memory/lib/tools），所以把 user 映射到 CONTRACT，
+// 既能写契约，又保证 DSH 永远碰不到身份画像 USER.md。
+const FILE_KEY = { memory: 'MEMORY', user: 'CONTRACT', contract: 'CONTRACT' };
+const FILE_PATH = { memory: 'memories/MEMORY.md', user: 'memories/CONTRACT.md', contract: 'memories/CONTRACT.md' };
+const LABEL = { memory: '共享记忆（索引）', user: '协作契约（怎么干活）', contract: '协作契约（怎么干活）' };
 const SEP_RE = /\r?\n\u00a7\r?\n/;
 const BUDGET = Number(process.env.BRAIN_CONTEXT_BUDGET || 4000);
 
@@ -34,7 +37,7 @@ export const inject = ['memory'];
 
 function limits(target) {
   const rules = brain.rules;
-  const f = rules.files[FILE_KEY[target] === 'MEMORY' ? 'MEMORY.md' : 'USER.md'] || {};
+  const f = rules.files[`${FILE_KEY[target] || target.toUpperCase()}.md`] || {};
   return { chars: Number(f.char_limit) || 2200, entries: Number(f.entry_max) || 150 };
 }
 
@@ -115,10 +118,10 @@ const provider = {
 
   async snapshot() {
     const memory = list('memory');
-    const user = list('user');
+    const contract = list('contract');
     const h = crypto.createHash('sha256');
-    h.update(memory.join('\n§\n')); h.update('\u0000'); h.update(user.join('\n§\n'));
-    return { version: 1, sha256: h.digest('hex'), memory, user };
+    h.update(memory.join('\n§\n')); h.update('\u0000'); h.update(contract.join('\n§\n'));
+    return { version: 1, sha256: h.digest('hex'), memory, contract };
   },
 
   async renderContext() {
@@ -136,13 +139,30 @@ const provider = {
       parts.push(`### ${LABEL[target]}\n${body}${note}`);
       used += body.length;
     };
-    // 画像先注入：它比索引短，但缺了它整个注入就失去意义
-    push('user');
+    // 2026-11-29：DSH 是工程项目工具，只注入「协作契约 + 索引」，不注入个人画像（USER.md）
+    push('contract');
     push('memory');
+    // 2026-11-29：活跃项目作用域（BRAIN_SCOPE / scope.json / cwd 匹配），只注入当前项目
+    try {
+      const code = typeof brain.activeScope === 'function' ? brain.activeScope() : null;
+      if (code) {
+        const scFile = path.join(ROOT, 'memories', 'scopes', `${code}.md`);
+        const text = fs.readFileSync(scFile, 'utf8').trim();
+        const room = BUDGET - used;
+        if (text && room > 80) {
+          const { body, dropped } = clipAtEntry(text, room);
+          if (body) {
+            const note = dropped ? `\n…（还有 ${dropped} 条未注入）` : '';
+            parts.push(`### 项目作用域（${code}）\n${body}${note}`);
+            used += body.length;
+          }
+        }
+      }
+    } catch { /* 没有作用域文件就跳过 */ }
     if (!parts.length) return '';
     return [
       `[chips-brain] 共享记忆（Chips 的大脑，根目录 ${ROOT}）。` +
-        '索引 memories\\MEMORY.md、画像 memories\\USER.md；正文在 skills\\<名>\\references\\ 与 memories\\records\\。' +
+        '索引 memories\\MEMORY.md、协作契约 memories\\CONTRACT.md；正文在 skills\\<名>\\references\\ 与 memories\\records\\。' +
         '写入只写一行：≤80 字的自包含短事实，或「一句话结论 + 指针」（见 skill <名> ／ → memories/records/<域>/<主题>.md），指针必须真实存在。' +
         '不要用 write/edit 直接改 memories/ 或 skills/。',
       ...parts,

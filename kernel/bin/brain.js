@@ -40,7 +40,10 @@ function parseYaml(text) {
       if (line.startsWith('- ')) break;
       const m = line.match(/^([A-Za-z0-9_.\-]+):\s*(.*)$/);
       if (!m) throw new Error('brain: 无法解析 yaml 行: ' + line);
-      const [, key, rest] = m;
+      const [, key, rawRest] = m;
+      // 2026-11-29 修：容器键后面的行内注释（如 `roots:  # 说明`）曾被当成值，
+      // 导致该键之后的整段配置被静默丢弃（records / limits 一直没生效）。
+      const rest = /^\s*#/.test(rawRest) ? '' : rawRest;
       i++;
       if (rest === '') {
         const next = lines[i];
@@ -87,11 +90,90 @@ class BrainError extends Error {
 }
 const die = (code, message, extra = {}) => { throw new BrainError(code, message, extra); };
 
+const SCOPES = RULES.scopes || {};
+const SCOPES_DIR = path.join(ROOT, SCOPES.dir || 'memories/scopes');
+
+function scopeFile(code) {
+  return path.join(SCOPES_DIR, `${code}.md`);
+}
+function scopeCfg() {
+  return {
+    path: path.relative(ROOT, scopeFile('x')).replace(/x\.md$/, '{code}.md'),
+    char_limit: Number(SCOPES.char_limit || 1000),
+    entry_max: Number(SCOPES.entry_max || 200),
+    short_fact_max: 200,
+    writable: true,
+  };
+}
+// 全局文件里出现了项目专属信号 → 返回命中的代号（infra 白名单豁免）
+function scopeLeak(text) {
+  const pats = SCOPES.leak_patterns || [];
+  if (!pats.length) return null;
+  const infra = SCOPES.infra_patterns || [];
+  if (infra.some((k) => k && String(text).includes(k))) return null;
+  return pats.find((p) => p && String(text).includes(p)) || null;
+}
+function activeScope() {
+  const env = String(process.env.BRAIN_SCOPE || '').trim();
+  if (env) return env;
+  // scope.json 向上找三层
+  let d = process.cwd();
+  for (let i = 0; i < 3; i++) {
+    try {
+      const f = path.join(d, 'scope.json');
+      if (fs.existsSync(f)) {
+        const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+        if (j && j.scope) return String(j.scope);
+      }
+    } catch { /* ignore */ }
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  const cwd = process.cwd().replace(/\\/g, '/');
+  for (const [code, root] of Object.entries(SCOPES.codes || {})) {
+    if (root && cwd.startsWith(String(root).replace(/\\/g, '/'))) return code;
+  }
+  return null;
+}
+
 function resolveFile(alias) {
+  if (String(alias || '').toLowerCase().startsWith('scope:')) {
+    const code = String(alias).slice(6).trim();
+    if (!code || !/^[\w.-]+$/.test(code)) die('unknown_file', `作用域代号不合法：${code}`);
+    return { key: `scopes/${code}.md`, cfg: scopeCfg(), abs: scopeFile(code), scope: code };
+  }
   const key = alias.endsWith('.md') ? alias : alias.toUpperCase() + '.md';
   const cfg = RULES.files[key];
   if (!cfg) die('unknown_file', `未知文件 ${key}，可选: ${Object.keys(RULES.files).join(', ')}`);
   return { key, cfg, abs: path.join(ROOT, cfg.path) };
+}
+
+// 其它可写记忆文件的条目（跨文件查重/形状体检用）：MEMORY / USER / CONTRACT
+function otherEntriesMap(key) {
+  const out = {};
+  for (const [k, c] of Object.entries(RULES.files)) {
+    if (k === key || c.writable === false) continue;
+    const abs = path.join(ROOT, c.path);
+    out[k] = fs.existsSync(abs) ? readEntries(abs).entries : [];
+  }
+  return out;
+}
+
+// 跨文件「完全相同/前缀包含」判定（append/applyOps 用；policy.findDuplicate 只管主题相似）
+function exactDupAcross(others, text) {
+  const n = normalize(text);
+  if (!n) return null;
+  for (const [file, list] of Object.entries(others)) {
+    for (const e of list) {
+      const ne = normalize(e);
+      if (!ne) continue;
+      if (ne === n || (Math.min(ne.length, n.length) >= 20 && (ne.startsWith(n) || n.startsWith(ne)))) {
+        return { file, entry: e };
+      }
+    }
+  }
+  return null;
 }
 
 function readEntries(abs) {
@@ -132,6 +214,7 @@ function releaseLock() {
 }
 
 function atomicWrite(abs, content) {
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
   const tmp = abs + '.tmp.' + process.pid;
   fs.writeFileSync(tmp, content, 'utf8');
   fs.renameSync(tmp, abs);
@@ -187,7 +270,7 @@ function validate(text, cfg, existing, opts = {}) {
       die('duplicate', '已存在相同或包含关系的条目，请用 replace', { existing: e.slice(0, 80) });
     }
   }
-  const used = existing.join(SEP).length;
+  const used = cpLen(existing.join(SEP));
   const after = used + (existing.length ? cpLen(SEP) : 0) + cpLen(t);
   if (after > cfg.char_limit && !opts.allowOverflow) {
     die('budget', `写入后 ${after} 字符，超过上限 ${cfg.char_limit}。先删旧条目或把细节搬到正文文件`, { after, limit: cfg.char_limit });
@@ -202,6 +285,14 @@ function cmdStatus() {
     const abs = path.join(ROOT, cfg.path);
     if (fs.existsSync(abs)) out.files[key] = usage(abs, cfg);
   }
+  if (fs.existsSync(SCOPES_DIR)) {
+    out.scopes = {};
+    for (const f of fs.readdirSync(SCOPES_DIR)) {
+      if (!f.endsWith('.md')) continue;
+      const code = f.replace(/\.md$/, '');
+      out.scopes[code] = usage(path.join(SCOPES_DIR, f), scopeCfg());
+    }
+  }
   const skillsDir = path.join(ROOT, 'skills');
   if (fs.existsSync(skillsDir)) out.skills = { dir: skillsDir };
   const recordsDir = path.join(ROOT, (RULES.records && RULES.records.dir) || 'memories/records');
@@ -212,16 +303,19 @@ function cmdStatus() {
 function cmdAppend(args) {
   const { key, cfg, abs } = resolveFile(args.file || 'MEMORY');
   if (cfg.writable === false) die('readonly', `${key} 是只读文件`);
+  if ((key === 'MEMORY.md' || key === 'CONTRACT.md') && args.text && !args.force) {
+    const leak = scopeLeak(args.text);
+    if (leak) die('scope_leak', `「${leak}」是项目专属内容，请写 scope:<代号>（memories/scopes/<代号>.md）或项目 skill，不要进全局文件`);
+  }
   acquireLock();
   try {
     const { entries } = readEntries(abs);
     // 跨 MEMORY/USER 查重
     if (!args.force && args.text) {
-      const otherKey = key === 'USER.md' ? 'MEMORY.md' : 'USER.md';
-      const otherCfg = RULES.files[otherKey];
-      let otherEntries = [];
-      if (otherCfg) otherEntries = readEntries(path.join(ROOT, otherCfg.path)).entries;
-      const dup = policy.findDuplicate(args.text, { [key]: entries, [otherKey]: otherEntries });
+      const others = otherEntriesMap(key);
+      const exact = exactDupAcross(others, args.text);
+      if (exact) die('duplicate', `已存在于 ${exact.file}：${exact.entry.slice(0, 80)}`, { existing: exact.entry.slice(0, 80) });
+      const dup = policy.findDuplicate(args.text, { ...others, [key]: entries });
       if (dup) {
         const hint = (dup.suggestions || []).map((s) => s.action).join('/');
         die(dup.reason, `${dup.detail}${hint ? `｜可选：${hint}` : ''}`, { suggestions: dup.suggestions || [] });
@@ -241,61 +335,125 @@ function cmdAppend(args) {
     let kept = entries.concat([t]);
     let archived = [];
     if (kept.join(SEP).length > cfg.char_limit) {
-      const r = archiveOldest(abs, cfg, entries, cpLen(t));
+      const r = archiveOldest(abs, cfg, entries, cpLen(t), key);
       kept = r.kept.concat([t]);
       archived = r.archived;
     }
     atomicWrite(abs, kept.join(SEP) + '\n');
     const u = usage(abs, cfg);
     audit('append', { file: key, chars: cpLen(t), total: u.chars, archived: archived.length });
-    return { ok: true, file: key, appended: cpLen(t), archived: archived.length, ...u };
+    const hint = routeHint(key, t);
+    if (hint) audit('route_hint', { file: key, layer: hint.layer, reason: hint.reason });
+    const out = { ok: true, file: key, appended: cpLen(t), archived: archived.length, ...u };
+    if (hint) out.route = hint;
+    return out;
   } finally { releaseLock(); }
 }
 
-// 超预算时把最老的条目移进 archive（头进先出），腾出空间而不是直接拒绝
-function archiveOldest(abs, cfg, entries, needChars) {
-  const dir = path.join(path.dirname(abs), 'archive');
-  fs.mkdirSync(dir, { recursive: true });
-  const base = path.basename(abs, '.md');
-  const archiveFile = path.join(dir, `${base}-archive.md`);
+// ---------------------------------------------------------------- 归档（2026-11-29 重写）
+// 对齐 Hermes：默认 refuse（拒绝 + 要求原子合并），不再自动 FIFO 淘汰。
+// archive 模式仅为回滚兼容保留；落点统一到 MIS 的 L2（技能内、可检索、进周分类）。
+function overflowPolicy(key) {
+  const ov = RULES.overflow || {};
+  const protect = Array.isArray(ov.protect) ? ov.protect : [];
+  if (protect.includes(key)) return 'refuse';
+  return String(ov.policy || 'refuse');
+}
+
+function archiveFileFor(key) {
+  const files = (RULES.archive && RULES.archive.files) || {};
+  if (files[key]) return path.join(ROOT, files[key]);
+  const cfg = RULES.files[key];
+  return path.join(path.dirname(path.join(ROOT, cfg.path)), 'archive', `${key.replace(/\.md$/, '')}-archive.md`);
+}
+
+function normalizeArchiveLine(s) {
+  return String(s).replace(/^\[[^\]]*\]\s*/, '').replace(/\s+/g, '').trim();
+}
+
+function writeArchive(key, entries) {
+  if (!entries.length) return 0;
+  const file = archiveFileFor(key);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const dedupe = !(RULES.archive && RULES.archive.dedupe === false);
+  const existing = new Set();
+  if (fs.existsSync(file)) {
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const n = normalizeArchiveLine(line);
+      if (n) existing.add(n);
+    }
+  }
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const header = fs.existsSync(file) ? '' : `# ${key.replace(/\.md$/, '')} 归档\n\n从记忆主文件移出的旧条目；可检索、可 promote、进周分类。\n\n`;
+  const out = [];
+  let skipped = 0;
+  for (const e of entries) {
+    const n = normalizeArchiveLine(e);
+    if (dedupe && existing.has(n)) { skipped += 1; continue; }
+    existing.add(n);
+    out.push(`[${stamp}] ${e}`);
+  }
+  if (out.length) fs.appendFileSync(file, header + out.join('\n') + '\n', 'utf8');
+  if (skipped) audit('archive_skip', { file: key, duplicates: skipped });
+  return out.length;
+}
+
+function overError(cfg, total) {
+  const over = total - cfg.char_limit;
+  return die('would_exceed',
+    `写入后 ${total}/${cfg.char_limit} 字符，超出 ${over}；请先 remove/压缩 ≥${over} 字符，或用一个 operations 批次同时删除+新增（不再替你淘汰旧条目）`,
+    { limit: cfg.char_limit, total, over, purge_at_least: over, actions: ['remove', 'compress', 'batch'] });
+}
+
+function archiveOldest(abs, cfg, entries, needChars, key) {
+  const total = entries.length ? cpLen(entries.join(SEP)) + cpLen(SEP) + needChars : needChars;
+  if (overflowPolicy(key) === 'refuse') overError(cfg, total);
   const rest = entries.slice();
   const archived = [];
   const room = () => cfg.char_limit - needChars - (rest.length ? cpLen(SEP) : 0);
-  while (rest.length > 1 && rest.join(SEP).length > room()) {
-    archived.push(rest.shift());
-  }
+  while (rest.length > 1 && cpLen(rest.join(SEP)) > room()) archived.push(rest.shift());
   if (!archived.length) {
     die('budget', `写入后超过上限 ${cfg.char_limit}，且单条新内容已占满预算。先删旧条目或把细节搬到正文文件`, { limit: cfg.char_limit });
   }
-  const stamp = new Date().toISOString().slice(0, 10);
-  const lines = archived.map((e) => `[${stamp}] ${e}`).join('\n');
-  const header = fs.existsSync(archiveFile) ? '' : `# ${base} 归档\n\n从记忆主文件移出的旧条目，按时间倒序可查。\n\n`;
-  fs.appendFileSync(archiveFile, header + lines + '\n', 'utf8');
-  audit('archive', { file: base, moved: archived.length });
+  const moved = writeArchive(key, archived);
+  audit('archive', { file: key, moved });
   return { kept: rest, archived };
 }
 
-// 把一组条目裁到预算内（头进先出）；用于 replace / applyOps
-function archiveToFit(abs, cfg, entries) {
+function archiveToFit(abs, cfg, entries, key, opts = {}) {
+  const total = entries.length ? cpLen(entries.join(SEP)) : 0;
+  if (total <= cfg.char_limit) return { kept: entries.slice(), archived: [] };
+  if (overflowPolicy(key) === 'refuse' && !opts.allowArchive) overError(cfg, total);
   const rest = entries.slice();
   const archived = [];
-  if (rest.join(SEP).length <= cfg.char_limit) return { kept: rest, archived };
-  const dir = path.join(path.dirname(abs), 'archive');
-  fs.mkdirSync(dir, { recursive: true });
-  const base = path.basename(abs, '.md');
-  const archiveFile = path.join(dir, `${base}-archive.md`);
-  while (rest.length > 1 && rest.join(SEP).length > cfg.char_limit) archived.push(rest.shift());
-  if (rest.join(SEP).length > cfg.char_limit) {
+  while (rest.length > 1 && cpLen(rest.join(SEP)) > cfg.char_limit) archived.push(rest.shift());
+  if (cpLen(rest.join(SEP)) > cfg.char_limit) {
     die('budget', `单条内容已超过上限 ${cfg.char_limit}，无法通过归档腾出空间`, { limit: cfg.char_limit });
   }
-  if (archived.length) {
-    const stamp = new Date().toISOString().slice(0, 10);
-    const lines = archived.map((e) => `[${stamp}] ${e}`).join('\n');
-    const header = fs.existsSync(archiveFile) ? '' : `# ${base} 归档\n\n从记忆主文件移出的旧条目，按时间倒序可查。\n\n`;
-    fs.appendFileSync(archiveFile, header + lines + '\n', 'utf8');
-    audit('archive', { file: base, moved: archived.length });
-  }
+  const moved = writeArchive(key, archived);
+  if (moved) audit('archive', { file: key, moved });
   return { kept: rest, archived };
+}
+
+// ---------------------------------------------------------------- 写路由（只提示，不拦截）
+function routeHint(key, text) {
+  const mode = String((RULES.routing || {}).mode || 'off');
+  if (mode === 'off') return null;
+  let r = null;
+  try { r = policy.route(text, key, RULES); } catch { return null; }
+  if (!r) return null;
+  const target = key === 'USER.md' ? 'user' : key === 'CONTRACT.md' ? 'contract' : 'memory';
+  if (r.layer === target) return null;
+  if (key === 'USER.md' && r.layer === 'skill') return null;
+  const tips = {
+    user: '这是身份/口味画像，建议写 USER.md（只给 Hermes 注入）',
+    contract: '这是协作契约（怎么干活），建议写 CONTRACT.md（两个宿主都注入）',
+    memory: '这是环境事实，建议写进 MEMORY',
+    skill: '这是项目细节，建议正文写进技能 references/，记忆只留一行索引',
+  };
+  return { layer: r.layer, reason: r.reason, confidence: r.confidence, mode, tip: tips[r.layer] || '' };
 }
 
 // ------------------------------------------------------------------ check (查询式)
@@ -303,27 +461,32 @@ function cmdCheck(args) {
   const text = String(args.text || '').trim();
   const { key, cfg, abs } = resolveFile(args.file || 'MEMORY');
   if (!text) return { ok: false, reason: 'empty', detail: '内容为空' };
+  if (key === 'MEMORY.md' || key === 'CONTRACT.md') {
+    const leak = scopeLeak(text);
+    if (leak) return { ok: false, reason: 'scope_leak', detail: `「${leak}」是项目专属内容，请写 scope:<代号> 或项目 skill` };
+  }
   for (const re of FORBID) {
     if (re.test(text)) return { ok: false, reason: 'forbidden', detail: '命中禁写模式：疑似密钥' };
   }
-  const otherKey = key === 'USER.md' ? 'MEMORY.md' : 'USER.md';
-  const otherCfg = RULES.files[otherKey];
   const entries = readEntries(abs).entries;
-  const otherEntries = otherCfg ? readEntries(path.join(ROOT, otherCfg.path)).entries : [];
+  const others = otherEntriesMap(key);
   // 精确/前缀重复（与 append 同口径）
   const n = normalize(text);
-  for (const e of [...entries, ...otherEntries]) {
+  for (const e of [...entries, ...Object.values(others).flat()]) {
     const ne = normalize(e);
     if (!ne) continue;
     if (ne === n || (Math.min(ne.length, n.length) >= 20 && (ne.startsWith(n) || n.startsWith(ne)))) {
       return { ok: false, reason: 'duplicate', detail: `已有相同或包含关系的条目：${e.slice(0, 80)}`, suggestions: [{ action: 'merge', hint: '用 replace 更新原条目' }] };
     }
   }
-  const dup = policy.findDuplicate(text, { [key]: entries, [otherKey]: otherEntries });
+  const dup = policy.findDuplicate(text, { ...others, [key]: entries });
   if (dup) return dup;
   const pol = policy.checkPolicy(text, policyOpts(cfg, entries));
   if (!pol.ok) return pol;
-  return { ok: true, shape: pol.shape, chars: cpLen(text), limit: cfg.char_limit, entries: entries.length };
+  const out = { ok: true, shape: pol.shape, chars: cpLen(text), limit: cfg.char_limit, entries: entries.length };
+  const hint = routeHint(key, text);
+  if (hint) out.route = hint;
+  return out;
 }
 
 // ---------------------------------------------------------------- 原子批量（2026-11-24 新增）
@@ -339,9 +502,7 @@ function cmdApplyOps(args) {
     die('bad_ops', 'ops 不是合法 JSON 数组（--ops_json 或 --ops_file）');
   }
   if (!Array.isArray(ops) || ops.length === 0) die('bad_ops', 'ops 为空');
-  const otherKey = key === 'USER.md' ? 'MEMORY.md' : 'USER.md';
-  const otherCfg = RULES.files[otherKey];
-  const otherEntries = otherCfg ? readEntries(path.join(ROOT, otherCfg.path)).entries : [];
+  const others = otherEntriesMap(key);
 
   acquireLock();
   try {
@@ -356,8 +517,14 @@ function cmdApplyOps(args) {
       try {
         if (action === 'add') {
           if (!text) die('empty', `${at}：缺 facts`);
+          if ((key === 'MEMORY.md' || key === 'CONTRACT.md') && !op.force && !args.force) {
+            const leak = scopeLeak(text);
+            if (leak) die('scope_leak', `${at}：「${leak}」是项目专属内容，写 scope:<代号> 或项目 skill`);
+          }
           if (!op.force && !args.force) {
-            const dup = policy.findDuplicate(text, { [key]: working, [otherKey]: otherEntries });
+            const exact = exactDupAcross(others, text);
+            if (exact) die('duplicate', `${at}：已存在于 ${exact.file}：${exact.entry.slice(0, 60)}`);
+            const dup = policy.findDuplicate(text, { ...others, [key]: working });
             if (dup) die(dup.reason, `${at}：${dup.detail}`, { suggestions: dup.suggestions || [] });
           }
           working = working.concat([validate(text, cfg, working, { force: !!(op.force || args.force) })]);
@@ -371,6 +538,10 @@ function cmdApplyOps(args) {
         } else if (action === 'replace') {
           if (!oldText) die('missing_match', `${at}：缺 old_text`);
           if (!text) die('empty', `${at}：缺 facts`);
+          if ((key === 'MEMORY.md' || key === 'CONTRACT.md') && !op.force && !args.force) {
+            const leak = scopeLeak(text);
+            if (leak) die('scope_leak', `${at}：「${leak}」是项目专属内容，写 scope:<代号> 或项目 skill`);
+          }
           const pos = working.findIndex((e) => e.includes(oldText));
           if (pos < 0) die('not_found', `${at}：没有包含「${oldText}」的条目`);
           const rest = working.filter((_, i) => i !== pos);
@@ -389,11 +560,19 @@ function cmdApplyOps(args) {
         throw e;
       }
     }
-    const fitted = archiveToFit(abs, cfg, working);
+    const fitted = archiveToFit(abs, cfg, working, key);
     atomicWrite(abs, fitted.kept.join(SEP) + '\n');
     const u = usage(abs, cfg);
     audit('apply_ops', { file: key, ops: plan.length, total: u.chars, archived: fitted.archived.length });
-    return { ok: true, file: key, applied: plan.length, archived: fitted.archived.length, ...u };
+    const hints = [];
+    for (const op of ops) {
+      const txt = String(op && (op.facts != null ? op.facts : op.content != null ? op.content : '')).trim();
+      const h = txt ? routeHint(key, txt) : null;
+      if (h) { hints.push(h); audit('route_hint', { file: key, layer: h.layer, reason: h.reason }); }
+    }
+    const out = { ok: true, file: key, applied: plan.length, archived: fitted.archived.length, ...u };
+    if (hints.length) out.route = hints;
+    return out;
   } finally { releaseLock(); }
 }
 
@@ -441,7 +620,7 @@ function cmdResolve(args) {
     const { key, cfg, abs } = resolveFile(item.file.replace('.md', ''));
     const { entries } = readEntries(abs);
     const t = validate(item.text, cfg, entries, { force: true, allowOverflow: true });
-    const r = archiveToFit(abs, cfg, entries.concat([t]));
+    const r = archiveToFit(abs, cfg, entries.concat([t]), key, { allowArchive: true });
     atomicWrite(abs, r.kept.join(SEP) + '\n');
     item.status = 'resolved';
     writePending(arr);
@@ -470,7 +649,7 @@ function cmdReplace(args) {
     }
     const t = validate(args.text, cfg, rest, { force: !!args.force, allowOverflow: true });
     const replaced = entries.slice(0, idx).concat([t], entries.slice(idx + 1));
-    const fitted = archiveToFit(abs, cfg, replaced);
+    const fitted = archiveToFit(abs, cfg, replaced, key);
     atomicWrite(abs, fitted.kept.join(SEP) + '\n');
     const u = usage(abs, cfg);
     audit('replace', { file: key, match: args.match.slice(0, 40), total: u.chars, archived: fitted.archived.length });
@@ -522,6 +701,7 @@ function cmdSearch(args) {
     const abs = path.join(ROOT, cfg.path);
     if (fs.existsSync(abs)) files.push(abs);
   }
+  if (fs.existsSync(SCOPES_DIR)) walk(SCOPES_DIR, files);
   walk(path.join(ROOT, 'skills'), files);
   const recordsDir = path.join(ROOT, (RULES.records && RULES.records.dir) || 'memories/records');
   if (fs.existsSync(recordsDir)) walk(recordsDir, files);
@@ -587,14 +767,24 @@ function cmdDoctor() {
     const abs = path.join(ROOT, cfg.path);
     if (!fs.existsSync(abs)) continue;
     const { entries } = readEntries(abs);
-    const otherKey = key === 'USER.md' ? 'MEMORY.md' : 'USER.md';
-    const otherCfg = RULES.files[otherKey];
-    const otherEntries = otherCfg && fs.existsSync(path.join(ROOT, otherCfg.path)) ? readEntries(path.join(ROOT, otherCfg.path)).entries : [];
+    const others = otherEntriesMap(key);
+    const otherEntries = Object.values(others).flat();
     entries.forEach((e, i) => {
       const r = policy.checkPolicy(e, policyOpts(cfg, entries.filter((_, j) => j !== i).concat(otherEntries)));
       if (!r.ok && !['duplicate', 'duplicate_topic', 'similar_entry'].includes(r.reason)) {
         add('warn', 'index_shape', `${key} 第 ${i + 1} 条 ${r.reason}：${e.slice(0, 60)}`);
       }
+    });
+  }
+
+  // 2b) 作用域泄漏：全局文件里出现项目专属内容（写闸之外的存量检查）
+  for (const key of ['MEMORY.md', 'CONTRACT.md']) {
+    const cfg = RULES.files[key];
+    const abs = cfg ? path.join(ROOT, cfg.path) : null;
+    if (!abs || !fs.existsSync(abs)) continue;
+    readEntries(abs).entries.forEach((e, i) => {
+      const hit = scopeLeak(e);
+      if (hit) add('warn', 'scope_leak', `${key} 第 ${i + 1} 条含「${hit}」：应移到 scope:${hit} 或项目 skill`);
     });
   }
 
@@ -645,7 +835,16 @@ function parseArgs(argv) {
   return out;
 }
 
+function cmdScope() {
+  const code = activeScope();
+  const pathAbs = code ? scopeFile(code) : null;
+  return { ok: true, scope: code, file: pathAbs && fs.existsSync(pathAbs) ? path.relative(ROOT, pathAbs) : null };
+}
+
 const API = {
+  scope: cmdScope,
+  activeScope,
+  scopeFile,
   status: cmdStatus,
   check: cmdCheck,
   append: cmdAppend,
@@ -674,7 +873,7 @@ if (require.main === module) {
     console.log(JSON.stringify(result, null, 2));
     if (cmd === 'doctor' && result && result.ok === false) process.exitCode = 2;
   } catch (e) {
-    const payload = { ok: false, error: e.code || 'exception', message: e.message, ...(e.extra || {}) };
+    const payload = { ok: false, reason: e.code || 'exception', error: e.code || 'exception', detail: e.message, message: e.message, ...(e.extra || {}) };
     console.log(JSON.stringify(payload, null, 2));
     process.exit(1);
   }
