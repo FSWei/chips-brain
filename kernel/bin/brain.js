@@ -93,6 +93,32 @@ const die = (code, message, extra = {}) => { throw new BrainError(code, message,
 const SCOPES = RULES.scopes || {};
 const SCOPES_DIR = path.join(ROOT, SCOPES.dir || 'memories/scopes');
 
+// 「局部坐标」：只在某台机器/某个安装里成立的写法。出现在全局记忆里＝该写 scope 或 skill。
+// 正则来自 rules.yaml 的 scopes.local_signals（python 侧读同一份，改规则只改一处）
+const DEFAULT_LOCAL_SIGNALS = [
+  /(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]/,  // D:\  C:/（前面不能紧跟字母，否则 https:// 误命中）
+  /\/mnt\/[a-z]\//,              // /mnt/d/
+  /:\d{4,5}(?![\d:])/,           // :8080（时间 12:30 不会命中）
+  /\b\d{1,3}(\.\d{1,3}){3}\b/,   // IP
+  /\bprofiles?\//,               // profiles/desktop
+];
+const LOCAL_SIGNALS = (() => {
+  const raw = SCOPES.local_signals;
+  if (!Array.isArray(raw) || !raw.length) return DEFAULT_LOCAL_SIGNALS;
+  const out = [];
+  for (const p of raw) {
+    try { out.push(new RegExp(String(p), 'i')); } catch { /* 坏正则跳过，不炸整条规则 */ }
+  }
+  return out.length ? out : DEFAULT_LOCAL_SIGNALS;
+})();
+const DEFAULT_POINTER_SRC = '(?:^|[^A-Za-z0-9_-])(skill|file)[: ]\\s*[\\w./\\u4e00-\\u9fa5-]+';
+const POINTER_RE = (() => {
+  try { return new RegExp(String(SCOPES.pointer_pattern || DEFAULT_POINTER_SRC)); }
+  catch { return new RegExp(DEFAULT_POINTER_SRC); }
+})();
+const ENTITY_MIN_LEN = Number(SCOPES.entity_min_len || 5);
+const ENTITY_SOURCES = { codes: true, extra_keys: true, scopes_dir: true, skills_dir: true, ...(SCOPES.entity_sources || {}) };
+
 function scopeFile(code) {
   return path.join(SCOPES_DIR, `${code}.md`);
 }
@@ -106,12 +132,68 @@ function scopeCfg() {
   };
 }
 // 全局文件里出现了项目专属信号 → 返回命中的代号（infra 白名单豁免）
+// 已登记的实体键 = codes ∪ extra_keys ∪ scopes/*.md 文件名
+// （新建 memories/scopes/XXX.md 就等于登记了 XXX，不需要回来改 rules.yaml）
+let _KEY_CACHE = null;
+function skillNames() {
+  const out = new Set();
+  const skillsDir = path.join(ROOT, 'skills');
+  const scan = (dir, depth) => {
+    let items = [];
+    try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const it of items) {
+      if (!it.isDirectory() || it.name.startsWith('.') || it.name.startsWith('_')) continue;
+      const abs = path.join(dir, it.name);
+      if (fs.existsSync(path.join(abs, 'SKILL.md'))) out.add(it.name);
+      else if (depth > 0) scan(abs, depth - 1);
+    }
+  };
+  scan(skillsDir, 1);
+  return out;
+}
+function registeredKeys() {
+  if (_KEY_CACHE) return _KEY_CACHE;
+  const keys = new Set();
+  if (ENTITY_SOURCES.codes) for (const k of Object.keys(SCOPES.codes || {})) keys.add(k);
+  if (ENTITY_SOURCES.extra_keys) for (const k of (SCOPES.extra_keys || [])) keys.add(k);
+  if (ENTITY_SOURCES.scopes_dir) {
+    try {
+      for (const f of fs.readdirSync(SCOPES_DIR)) {
+        if (f.endsWith('.md')) keys.add(f.slice(0, -3));
+      }
+    } catch { /* 目录不存在就只认配置 */ }
+  }
+  // 技能名也是实体键：新项目按约定要建 skill，建完就算登记，不用回来改 rules.yaml
+  // （ASCII 名只收 ≥entity_min_len 的，避免 mis/todo 这类短词误伤）
+  if (ENTITY_SOURCES.skills_dir) {
+    for (const n of skillNames()) {
+      if (n.length >= ENTITY_MIN_LEN || /[\u4e00-\u9fa5]/.test(n)) keys.add(n);
+    }
+  }
+  _KEY_CACHE = [...keys].filter((k) => k && k.length >= 2);
+  return _KEY_CACHE;
+}
+function keyHit(text, key) {
+  if (/^[\x00-\x7F]+$/.test(key)) {
+    const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^A-Za-z0-9_-])${esc}($|[^A-Za-z0-9_-])`, 'i').test(text);
+  }
+  return text.includes(key);
+}
 function scopeLeak(text) {
+  const s = String(text);
   const pats = SCOPES.leak_patterns || [];
-  if (!pats.length) return null;
   const infra = SCOPES.infra_patterns || [];
-  if (infra.some((k) => k && String(text).includes(k))) return null;
-  return pats.find((p) => p && String(text).includes(p)) || null;
+  // 带指针的条目只是索引：细节已经在 skill/正文里，允许提到代号
+  const hasPointer = POINTER_RE.test(s);
+  const infraExempt = infra.some((k) => k && s.includes(k));
+  const named = pats.find((p) => p && s.includes(p));
+  if (named) return infraExempt || hasPointer ? null : named;
+  if (hasPointer || infraExempt) return null;
+  // 组合规则（处理未登记的新项目/非项目实体）：已登记 scope 键 + 本机局部坐标 → 拒
+  const localized = LOCAL_SIGNALS.some((re) => re.test(s));
+  if (!localized) return null;
+  return registeredKeys().find((k) => keyHit(s, k)) || null;
 }
 function activeScope() {
   const env = String(process.env.BRAIN_SCOPE || '').trim();
@@ -723,9 +805,14 @@ function cmdSearch(args) {
 // ---------------------------------------------------------------- 审计补记（只追加）
 function cmdAudit(args) {
   const action = String(args.action || 'note');
-  const file = args.file ? resolveFile(args.file).key : undefined;
+  const resolved = args.file ? resolveFile(args.file) : { key: undefined };
+  const file = resolved.key;
   const detail = { file, chars: Number(args.chars || 0) };
+  // total 缺省时按磁盘现状算：宿主侧（Hermes memory 工具）写完再补记，doctor 靠它判断「有没有未经 brain 的改动」
   if (args.total !== undefined) detail.total = Number(args.total);
+  else if (resolved.abs && fs.existsSync(resolved.abs)) {
+    detail.total = usage(resolved.abs, resolved.cfg).chars;
+  }
   if (args.note) detail.note = String(args.note).slice(0, 200);
   audit(action, detail);
   return { ok: true, action, file, agent: AGENT(), total: detail.total };
@@ -743,7 +830,10 @@ function lastAuditTotal(fileKey) {
   return null;
 }
 
-function cmdDoctor() {
+async function cmdDoctor(args) {
+  // 默认自动分诊（只在真的有 scope_leak 时才调 LLM，最多 8 条）；--no-classify 关闭
+  const classifyWanted = !(args && args.no_classify);
+  const leaks = [];
   const issues = [];
   const add = (level, check, detail) => issues.push({ level, check, detail });
   const recordsDir = path.join(ROOT, (RULES.records && RULES.records.dir) || 'memories/records');
@@ -784,8 +874,19 @@ function cmdDoctor() {
     if (!abs || !fs.existsSync(abs)) continue;
     readEntries(abs).entries.forEach((e, i) => {
       const hit = scopeLeak(e);
-      if (hit) add('warn', 'scope_leak', `${key} 第 ${i + 1} 条含「${hit}」：应移到 scope:${hit} 或项目 skill`);
+      if (hit) {
+        add('warn', 'scope_leak', `${key} 第 ${i + 1} 条含「${hit}」：应移到 scope:${hit} 或项目 skill`);
+        leaks.push({ file: key.replace(/\.md$/, ''), entry: e, hit });
+      }
     });
+  }
+  // 2c) 可选：被拦的存量条目交给 LLM 分诊（--classify，默认不跑，避免无谓 token）
+  if (classifyWanted && leaks.length) {
+    const triage = [];
+    for (const f of leaks.slice(0, 8)) {
+      triage.push({ file: f.file, entry: f.entry.slice(0, 120), result: await cmdClassify({ file: f.file, reason: 'scope_leak', text: f.entry }) });
+    }
+    issues.push({ level: 'info', check: 'classify', detail: triage });
   }
 
   // 3) 孤儿正文：records 下的文件没有任何记忆条目/技能引用
@@ -841,7 +942,171 @@ function cmdScope() {
   return { ok: true, scope: code, file: pathAbs && fs.existsSync(pathAbs) ? path.relative(ROOT, pathAbs) : null };
 }
 
+// ---------------------------------------------------------------- classify（拦截后的 LLM 分诊）
+// 设计与提示词见 .brain/prompts/classify.md；凭据只从环境变量取，brain 不存 key。
+function skillCatalog() {
+  const out = [];
+  const skillsDir = path.join(ROOT, 'skills');
+  const scan = (dir, depth) => {
+    let items = [];
+    try { items = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const it of items) {
+      if (!it.isDirectory() || it.name.startsWith('.') || it.name.startsWith('_')) continue;
+      const abs = path.join(dir, it.name);
+      const skillFile = path.join(abs, 'SKILL.md');
+      if (fs.existsSync(skillFile)) {
+        let desc = '';
+        try {
+          const head = fs.readFileSync(skillFile, 'utf8').slice(0, 600);
+          const m = head.match(/^description:\s*(.+)$/m);
+          desc = m ? m[1].trim().replace(/^["']|["']$/g, '').slice(0, 70) : '';
+        } catch { /* 缺描述不影响候选 */ }
+        out.push({ name: it.name, desc });
+      } else if (depth > 0) scan(abs, depth - 1);
+    }
+  };
+  scan(skillsDir, 1);
+  return out;
+}
+
+function rankCandidates(text, catalog, limit = 6) {
+  const grams = (s) => {
+    const out = new Set();
+    const clean = String(s || '');
+    for (let i = 0; i < clean.length - 1; i++) {
+      const g = clean.slice(i, i + 2);
+      if (/[\u4e00-\u9fa5]{2}/.test(g) || /[A-Za-z0-9_-]{2,}/.test(g)) out.add(g.toLowerCase());
+    }
+    return out;
+  };
+  const hay = grams(text);
+  const low = String(text).toLowerCase();
+  const nameScore = (name) => {
+    const n = String(name).toLowerCase();
+    if (n && low.includes(n)) return 6;
+    const parts = n.split(/[-_]/).filter((p) => p.length >= 3);
+    return parts.some((p) => low.includes(p)) ? 3 : 0;
+  };
+  const ranked = catalog
+    .map((s) => {
+      const own = grams(s.desc);
+      let overlap = 0;
+      for (const g of own) if (hay.has(g)) overlap++;
+      return { ...s, score: nameScore(s.name) + overlap };
+    })
+    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  const useful = ranked.filter((s) => s.score > 0).slice(0, limit);
+  // 一个都对不上时给极少量兜底候选，避免把 8 个不相关技能塞进 prompt
+  return useful.length ? useful : ranked.slice(0, 3);
+}
+
+function llmSettings() {
+  const cfg = (RULES.llm || {});
+  const key = process.env[cfg.api_key_env || 'BRAIN_LLM_KEY'] || process.env.DEEPSEEK_API_KEY || '';
+  return {
+    base_url: (process.env.BRAIN_LLM_BASE_URL || cfg.base_url || 'https://api.deepseek.com/v1').replace(/\/$/, ''),
+    model: process.env.BRAIN_LLM_MODEL || cfg.model || 'deepseek-flash',
+    key,
+    timeout_ms: Number(cfg.timeout_ms || 20000),
+    max_tokens: Number(cfg.max_tokens || 700),
+  };
+}
+
+function loadPrompt() {
+  const abs = path.join(ROOT, '.brain', 'prompts', 'classify.md');
+  const raw = fs.readFileSync(abs, 'utf8');
+  const sys = raw.split('## System')[1].split('## Few-shot')[0].trim();
+  return { system: sys, template: raw.split('## User')[1].trim() };
+}
+
+function llmChat(settings, system, user) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(`${settings.base_url}/chat/completions`);
+    const body = JSON.stringify({
+      model: settings.model,
+      temperature: 0,
+      max_tokens: settings.max_tokens,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    });
+    const lib = url.protocol === 'http:' ? require('http') : require('https');
+    const req = lib.request(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${settings.key}` },
+      timeout: settings.timeout_ms,
+    }, (res) => {
+      let buf = '';
+      res.on('data', (c) => { buf += c; });
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(buf);
+          if (data.error) return reject(new Error(data.error.message || 'llm_error'));
+          resolve(String(data.choices?.[0]?.message?.content || ''));
+        } catch (e) { reject(new Error(`bad_response: ${buf.slice(0, 120)}`)); }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+async function cmdClassify(args) {
+  const text = String(args.text || '').trim();
+  if (!text) return { ok: false, reason: 'empty', detail: '缺少 --text' };
+  const settings = llmSettings();
+  if (!settings.key) {
+    return { ok: false, reason: 'llm_not_configured', detail: '未设置 BRAIN_LLM_KEY（或 DEEPSEEK_API_KEY）' };
+  }
+  const fileKey = args.file ? resolveFile(args.file).key : 'MEMORY.md';
+  const cfg = RULES.files[fileKey] || {};
+  const catalog = skillCatalog();
+  const skills = rankCandidates(text, catalog).map((s) => s.name);
+  const scopes = registeredKeys();
+  const payload = {
+    file: fileKey,
+    reason: String(args.reason || 'unknown'),
+    text: text.slice(0, 400),
+    candidates: { skills, scopes: scopes.slice(0, 40) },
+    limits: { entry_max: Number(cfg.entry_max || 150), char_limit: Number(cfg.char_limit || 2200) },
+  };
+  const { system, template } = loadPrompt();
+  const user = template.replace('{{PAYLOAD}}', JSON.stringify(payload, null, 0));
+  let raw;
+  try {
+    raw = await llmChat(settings, system, user);
+  } catch (e) {
+    return { ok: false, reason: 'llm_error', detail: String(e.message || e) };
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw.trim().replace(/^```(?:json)?|```$/g, '').trim()); }
+  catch { return { ok: false, reason: 'bad_json', detail: raw.slice(0, 200) }; }
+  const decision = String(parsed.decision || '').trim();
+  const target = String(parsed.target || '').trim();
+  const allowed = new Set(['skill', 'skill_new', 'scope', 'contract', 'user', 'memory', 'drop']);
+  const problems = [];
+  if (!allowed.has(decision)) problems.push(`decision 非法：${decision}`);
+  if ((decision === 'skill' || decision === 'skill_new') && !target) problems.push('缺 target');
+  if (decision === 'skill' && target && !skills.includes(target)) problems.push(`target 不在候选里：${target}`);
+  if (decision === 'scope' && target && !scopes.includes(target)) problems.push(`scope 未登记：${target}`);
+  if (decision !== 'drop' && !parsed.index_line && decision !== 'skill') problems.push('缺 index_line');
+  return {
+    ok: problems.length === 0,
+    decision, target,
+    index_line: parsed.index_line || null,
+    why: String(parsed.why || '').slice(0, 80),
+    confidence: Number(parsed.confidence || 0),
+    model: settings.model,
+    candidates: skills,
+    ...(problems.length ? { reason: 'invalid_output', detail: problems.join('；') } : {}),
+  };
+}
+
 const API = {
+  classify: cmdClassify,
+  // 只跑作用域判据，供一致性用例（conformance/scope.jsonl）与调试对齐用
+  scopecheck: (args) => ({ ok: true, leak: scopeLeak(String(args.text || '')) }),
   scope: cmdScope,
   activeScope,
   scopeFile,
@@ -856,7 +1121,7 @@ const API = {
   pending: cmdPending,
   resolve: cmdResolve,
   audit: cmdAudit,
-  doctor: cmdDoctor,
+doctor: cmdDoctor,
   root: ROOT,
   rules: RULES,
 };
@@ -867,14 +1132,14 @@ if (require.main === module) {
   const args = parseArgs(process.argv.slice(2));
   if (args.agent) process.env.BRAIN_AGENT = String(args.agent);
   const cmd = args._[0] || 'status';
-  try {
+  (async () => {
     if (!API[cmd]) die('unknown_command', `未知命令 ${cmd}`);
-    const result = API[cmd](args);
+    const result = await API[cmd](args);
     console.log(JSON.stringify(result, null, 2));
     if (cmd === 'doctor' && result && result.ok === false) process.exitCode = 2;
-  } catch (e) {
+  })().catch((e) => {
     const payload = { ok: false, reason: e.code || 'exception', error: e.code || 'exception', detail: e.message, message: e.message, ...(e.extra || {}) };
     console.log(JSON.stringify(payload, null, 2));
     process.exit(1);
-  }
+  });
 }
