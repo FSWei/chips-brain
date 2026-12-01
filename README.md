@@ -43,8 +43,9 @@
 
 ```bash
 # 1. 建一个脑目录
-mkdir -p ~/agent-brain/.brain/bin ~/agent-brain/memories
+mkdir -p ~/agent-brain/.brain/bin ~/agent-brain/.brain/prompts ~/agent-brain/memories
 cp kernel/bin/*.js ~/agent-brain/.brain/bin/
+cp kernel/prompts/*.md ~/agent-brain/.brain/prompts/
 cp kernel/rules.example.yaml ~/agent-brain/.brain/rules.yaml
 
 # 2. 写第一条（默认读 $BRAIN_ROOT，未设置时按 bin/ 上两级推断）
@@ -85,6 +86,7 @@ node ~/agent-brain/.brain/bin/brain.js status
 | `resolve --id N --choice force\|drop` | 处理待定违规 |
 | `applyOps --ops-json '<[ops]>'` | 原子批量：同一把锁内全部校验通过才落盘，任一条失败整批不改 |
 | `audit` / `doctor` | 看审计尾部 / 只读体检（预算、每条形状、技能体积） |
+| `classify --text '…' [--reason R] [--file MEMORY]` | 被拒后让 LLM 分诊：这条该进哪个 skill / scope / 契约 / 该丢弃，并给出可落盘的改写（需配 key，见下） |
 
 所有命令输出 JSON，`--file MEMORY|USER` 指定目标，`--force` 跳过策略（仍绕不过密钥与预算）。
 
@@ -99,6 +101,18 @@ node ~/agent-brain/.brain/bin/brain.js status
 | **画像** | 仅 `USER.md`，`short_fact_max=200` 的自包含描述 | 一段人设/偏好 |
 
 多行、bullet、箭头链、表格、一个以上指针 → `structured_content` / `unindexed_detail`；正文去 `references/` 或 `memories/records/`，记忆只留一行。
+
+## 拦截后怎么走（可选 LLM 分诊）
+
+被闸拒绝的条目会落进 `.brain/pending.json`。除了人工 `resolve`，也可以让模型先判去处：
+
+```bash
+export BRAIN_LLM_KEY=sk-…          # 也接受 DEEPSEEK_API_KEY
+node ~/agent-brain/.brain/bin/brain.js classify --file MEMORY \
+  --reason scope_leak --text '那条被拒的原文'
+```
+
+返回固定字段的 JSON：`decision`（`skill|skill_new|scope|contract|user|memory|drop`）、`target`、可直接落盘的 `index_line`、`why`、`confidence`。技能候选由调用方按相关度裁剪后传入，模型不参与检索；提示词在 `.brain/prompts/classify.md`，**不配 key 就只做拒绝、不联网**。
 
 ## 配套脚本
 

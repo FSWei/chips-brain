@@ -1,13 +1,19 @@
 # 示例配置：真实项目代号/路径/画像词已替换为占位符
-# agent-brain 写入规则（Hermes 与 DSH 共读，唯一契约）
+# agent-brain 写入规则（HOST_B 与 HOST_A 共读，唯一契约）
 # 改了这里，两边同时生效；不要在插件里硬编码这些值。
 # ⚠️ brain.js 在 require 时一次性读入本文件：改完必须重启宿主进程（CLI 每次重读，不受影响）。
-version: 2
+version: 3
+# 引擎能力清单：两个宿主（brain.js / MIS 内置引擎）各自实现到哪一步，doctor 用它对齐。
+# 加新判据时：先在这里登记 → 两边实现 → 一致性用例里加样本。
+capabilities:
+  - scope_v2        # 显式名单 + 组合规则（实体键 + 局部坐标）
+  - classify_v1     # 拦截后 LLM 分诊
+  - audit_total     # 审计带 total，能判「未经记账的改写」
 
 files:
   MEMORY.md:
     path: memories/MEMORY.md
-    char_limit: 2200        # 与 Hermes config 的 memory_char_limit 保持一致
+    char_limit: 2200        # 与 HOST_B config 的 memory_char_limit 保持一致
     entry_max: 150          # 单条索引长度上限，超了说明该写进正文文件
     short_fact_max: 80      # 无指针的短事实：允许直接落记忆的最大长度
     writable: true
@@ -67,8 +73,8 @@ limits:
   skill_soft_chars: 15000   # doctor 提示线
   skill_hard_chars: 20000   # 上游作者规范线，doctor 标红
 
-# ── 2026-11-29 新增：对齐 Hermes 原生超限语义 ─────────────────────────
-# Hermes 的 MemoryStore 超限时「拒绝 + 要求同批先删再加」，不替模型淘汰。
+# ── 2026-11-29 新增：对齐 HOST_B 原生超限语义 ─────────────────────────
+# HOST_B 的 MemoryStore 超限时「拒绝 + 要求同批先删再加」，不替模型淘汰。
 # refuse = 只拒绝；archive = 旧行为（自动 FIFO 淘汰，保留作回滚开关）。
 overflow:
   policy: refuse
@@ -94,8 +100,8 @@ routing:
     - PROJECT_A
     - PROJECT_B
     - chitchat
-    - DSH
-    - Hermes
+    - HOST_A
+    - HOST_B
     - chips
     - stm32
     - lidar
@@ -130,6 +136,19 @@ scopes:
     PROJECT_B: /path/to/project-b
     PROJECT_C: /path/to/project-c
     PROJECT_D: /path/to/project-d
+    HOST_A: /path/to/host              # 宿主不是项目，但「装在 某盘私有目录」这类事实同样只属于它
+  extra_keys:               # 没有项目根、同样属于「某个环境/工具/主题」的实体
+    - HOST_A                   # 宿主
+    - PLATFORM_A                   # 平台/主题
+    - PLATFORM_B
+    - TOOL_A             # 工具链
+    - SERVICE_A                   # 外部服务
+    - SERVICE_B
+  # 两条判据（brain.js scopeLeak）：
+  #   1) 显式名单 leak_patterns 命中 → 拒；带 skill:/file: 指针或是基建词 → 放行
+  #   2) 组合规则：命中 codes/extra_keys 任一词 + 出现「局部坐标」→ 拒
+  #      局部坐标＝盘符路径、/mnt/x/、:端口、IP、profiles/。跨项目惯例（如「新项目放 D:\proj」）
+  #      不含实体代号，不受影响；新项目未登记时代号不会命中，但下次登记后存量会被 doctor 标出。
   leak_patterns:            # 全局文件里命中即拒（写之前挡）
     - PROJECT_A
     - PROJECT_B
@@ -143,8 +162,31 @@ scopes:
     - cron
     - 备份
     - WSL
+  # ↓ 组合规则的参数：node 与 python 两个引擎都读这里，改规则只改这一处
+  local_signals:            # 「局部坐标」正则（YAML 单引号内反斜杠原样传入，写单反斜杠即可）
+    - '(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]'   # D:\  C:/（前面紧跟字母不算，防 https:// 误命中）
+    - '/mnt/[a-z]/'                        # /mnt/d/
+    - ':\d{4,5}(?![\d:])'                  # :8080（12:30 这类时间不会命中）
+    - '\b\d{1,3}(\.\d{1,3}){3}\b'          # IP
+    - '\bprofiles?/'                       # profiles/desktop
+  pointer_pattern: '(?:^|[^A-Za-z0-9_-])(skill|file)[: ]\s*[\w./\u4e00-\u9fa5-]+'
+  entity_sources:           # 哪些东西算「已登记实体键」
+    codes: true
+    extra_keys: true
+    scopes_dir: true
+    skills_dir: true
+  entity_min_len: 5         # 仅对「技能名」生效的 ASCII 最短长度，防 mis/todo 这类短词误伤；codes/extra_keys 不受限
 
-# 技能写入护栏：只记账 + 提示（硬拦要 fork DSH 上游包，不做）
+# 拦截后的 LLM 分诊（brain.js classify）：提示词在 .brain/prompts/classify.md
+# 凭据只从环境变量读，rules 里不存 key；两个宿主各自注入密钥后调用。
+llm:
+  base_url: https://api.deepseek.com/v1
+  model: deepseek-flash
+  api_key_env: BRAIN_LLM_KEY     # 也接受 DEEPSEEK_API_KEY
+  timeout_ms: 20000
+  max_tokens: 700
+
+# 技能写入护栏：只记账 + 提示（硬拦要 fork HOST_A 上游包，不做）
 skill_write:
   warn_count_24h: 8
   warn_delta_chars: 1500
