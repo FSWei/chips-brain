@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 — 2026-12-08
+
+按需 sidecar、注入开关、确定性 session 审计。
+
+- `ops/brain_sidecar.py` / `ops/sidecar_client.py`
+  - 只绑 `127.0.0.1`、token 鉴权、lease 引用计数、空闲退出；
+  - key 支持环境变量或本地 `.brain/llm.key`；
+  - `/health` 暴露 `llm_configured` 与 `leases`。
+- `ops/agent_lease.py`
+  - DSH/Hermes 在 session start/end 起租/释放，不需要各自持有 key。
+- `ops/audit_llm.py`
+  - 只处理确定性路由未命中的条目；
+  - 批量 10 条、缓存、每日预算、发外部模型前脱敏；
+  - 兼容 `{"entries":[{"id","target"}]}` 输出。
+- `ops/session_audit.py`
+  - session-end 跑确定性 eval，不调用 LLM；
+  - 无 `eval_runner.py` 时安全跳过。
+- DSH adapter
+  - `agent/created|disposed` 自动 lease；
+  - 默认注入 brain，新增 `brain_inject` 工具与 `/brain-inject` 命令；
+  - 注入状态按 host 分键，关闭只停注入，不影响整理/审计。
+- 所有新增脚本使用 `BRAIN_ROOT` / 脚本位置推导，不硬编码安装路径。
+
 ## 0.2.0 — 2026-11-25
 
 写入闸从「形状过滤」收紧成「三种合法形状 + 可解析指针」，并补齐批量化、体检与配套脚本。

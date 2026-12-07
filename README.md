@@ -114,6 +114,43 @@ node ~/agent-brain/.brain/bin/brain.js classify --file MEMORY \
 
 返回固定字段的 JSON：`decision`（`skill|skill_new|scope|contract|user|memory|drop`）、`target`、可直接落盘的 `index_line`、`why`、`confidence`。技能候选由调用方按相关度裁剪后传入，模型不参与检索；提示词在 `.brain/prompts/classify.md`，**不配 key 就只做拒绝、不联网**。
 
+## 可选：按需 sidecar + 注入开关
+
+`ops/` 是可选组件，不装也能只用 kernel；装了之后 DSH/Hermes 可通过一个按需启动的本地 sidecar 调 LLM 兜底，并把 key 从 adapter 中移出去。
+
+```bash
+# 1) 复制 ops 脚本到脑根
+mkdir -p ~/agent-brain/ops
+cp ops/*.py ~/agent-brain/ops/
+
+# 2) 需要 PyYAML（audit 兜底读取 rules.yaml）
+#    pip install pyyaml
+
+# 3) key 只放本地（不要提交）
+mkdir -p ~/agent-brain/.brain/secrets
+printf '%s' 'sk-…' > ~/agent-brain/.brain/secrets/llm.key
+chmod 600 ~/agent-brain/.brain/secrets/llm.key
+
+# 4) 手动起/停（adapter 也会按需拉起）
+python3 ~/agent-brain/ops/brain_sidecar.py --serve
+```
+
+读取顺序：`BRAIN_LLM_KEY` → `DEEPSEEK_API_KEY` → `BRAIN_LLM_KEY_FILE` → `.brain/secrets/llm.key` → `.brain/llm.key`。  
+sidecar 只绑 `127.0.0.1`，默认 120 秒无 lease 自动退出。
+
+### 注入开关
+
+非 Hermes 宿主默认注入；可以按 host 关闭，不改配置文件：
+
+```bash
+python3 ~/agent-brain/ops/brain_inject.py off --host dsh
+python3 ~/agent-brain/ops/brain_inject.py status --host codex
+```
+
+- 状态：`.brain/runtime/injection.json` 的 `hosts.<name>`；
+- 关闭只停 system prompt 注入，memory/scope 写入、doctor、audit、sidecar 均继续；
+- Hermes 保持始终注入。
+
 ## 配套脚本
 
 | 脚本 | 作用 |
