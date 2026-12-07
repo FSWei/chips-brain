@@ -190,9 +190,10 @@ function scopeLeak(text) {
   const named = pats.find((p) => p && s.includes(p));
   if (named) return infraExempt || hasPointer ? null : named;
   if (hasPointer || infraExempt) return null;
-  // 组合规则（处理未登记的新项目/非项目实体）：已登记 scope 键 + 本机局部坐标 → 拒
+  // 组合规则（处理未登记的新项目/非项目实体）：已登记 scope 键 + 本机局部坐标/实例状态词 → 拒
   const localized = LOCAL_SIGNALS.some((re) => re.test(s));
-  if (!localized) return null;
+  const instance = (SCOPES.instance_patterns || []).some((k) => k && s.includes(k));
+  if (!localized && !instance) return null;
   return registeredKeys().find((k) => keyHit(s, k)) || null;
 }
 function activeScope() {
@@ -324,6 +325,7 @@ function policyOpts(cfg, existing) {
     skillsRoot: path.join(ROOT, 'skills'),
     brainRoot: ROOT,
     pointerRoots: Array.isArray(ptr.roots) && ptr.roots.length ? ptr.roots : undefined,
+    eventPatterns: Array.isArray(shapes.event_patterns) ? shapes.event_patterns : [],
     existingEntries: existing,
   };
 }
@@ -354,6 +356,14 @@ function validate(text, cfg, existing, opts = {}) {
   }
   const used = cpLen(existing.join(SEP));
   const after = used + (existing.length ? cpLen(SEP) : 0) + cpLen(t);
+  // 容量门禁（2026-12-01）：不是等到 100% 才拒；到 refuse_ratio 就要求先腾挪。
+  // archive 模式（旧行为）交给归档逻辑处理，不在这里拦。
+  const ratio = Number(cfg.refuse_ratio != null ? cfg.refuse_ratio : 0.98);
+  const capacityOn = opts.capacityGate !== false;
+  if (capacityOn && !opts.force && cfg.char_limit && after > cfg.char_limit * ratio) {
+    const pct = Math.round((after / cfg.char_limit) * 100);
+    die('budget_ratio', `写入后 ${after}/${cfg.char_limit}（${pct}%），超过容量门禁 ${Math.round(ratio * 100)}%。先删/压缩，或用一个原子批量同时腾挪`, { after, limit: cfg.char_limit, ratio });
+  }
   if (after > cfg.char_limit && !opts.allowOverflow) {
     die('budget', `写入后 ${after} 字符，超过上限 ${cfg.char_limit}。先删旧条目或把细节搬到正文文件`, { after, limit: cfg.char_limit });
   }
@@ -405,9 +415,9 @@ function cmdAppend(args) {
     }
     let t;
     try {
-      t = validate(args.text, cfg, entries, { force: !!args.force, allowOverflow: true });
+      t = validate(args.text, cfg, entries, { force: !!args.force, allowOverflow: true, capacityGate: overflowPolicy(key) === 'refuse' });
     } catch (e) {
-      const policyCodes = ['structured_content', 'too_many_points', 'domain_details', 'long_and_structured', 'dead_reference', 'dead_pointer', 'unindexed_detail', 'project_pileup', 'too_long'];
+      const policyCodes = ['structured_content', 'too_many_points', 'domain_details', 'long_and_structured', 'dead_reference', 'dead_pointer', 'unindexed_detail', 'project_pileup', 'too_long', 'event_without_pointer'];
       if (policyCodes.includes(e.code)) {
         const pid = recordPending(key, args.text || '', e);
         e.extra = { ...(e.extra || {}), pending_id: pid, hints: ['force', 'drop'] };
@@ -526,7 +536,7 @@ function routeHint(key, text) {
   let r = null;
   try { r = policy.route(text, key, RULES); } catch { return null; }
   if (!r) return null;
-  const target = key === 'USER.md' ? 'user' : key === 'CONTRACT.md' ? 'contract' : 'memory';
+  const target = key === 'USER.md' ? 'user' : key === 'CONTRACT.md' ? 'contract' : key.startsWith('scopes/') ? 'scope' : 'memory';
   if (r.layer === target) return null;
   if (key === 'USER.md' && r.layer === 'skill') return null;
   const tips = {
@@ -534,8 +544,12 @@ function routeHint(key, text) {
     contract: '这是协作契约（怎么干活），建议写 CONTRACT.md（两个宿主都注入）',
     memory: '这是环境事实，建议写进 MEMORY',
     skill: '这是项目细节，建议正文写进技能 references/，记忆只留一行索引',
+    scope: '这是某个项目/实例的专属状态，建议写 scope:<代号>（memories/scopes/<代号>.md）或项目技能',
+    cron: '这是定时/提醒类内容，建议建 cron/schedule 任务，不要写进记忆',
+    todo: '这是进度/承诺类内容，建议写 todo-ledger，不要写进记忆',
+    journal: '这是事件/流水类内容，建议写审计或 records 的 progress 段，记忆只留结论',
   };
-  return { layer: r.layer, reason: r.reason, confidence: r.confidence, mode, tip: tips[r.layer] || '' };
+  return { layer: r.layer, target: r.target, reason: r.reason, confidence: r.confidence, mode, tip: tips[r.layer] || '' };
 }
 
 // ------------------------------------------------------------------ check (查询式)
@@ -609,7 +623,7 @@ function cmdApplyOps(args) {
             const dup = policy.findDuplicate(text, { ...others, [key]: working });
             if (dup) die(dup.reason, `${at}：${dup.detail}`, { suggestions: dup.suggestions || [] });
           }
-          working = working.concat([validate(text, cfg, working, { force: !!(op.force || args.force) })]);
+          working = working.concat([validate(text, cfg, working, { force: !!(op.force || args.force), capacityGate: overflowPolicy(key) === 'refuse' })]);
           plan.push(action);
         } else if (action === 'remove') {
           if (!oldText) die('missing_match', `${at}：缺 old_text`);
@@ -627,13 +641,13 @@ function cmdApplyOps(args) {
           const pos = working.findIndex((e) => e.includes(oldText));
           if (pos < 0) die('not_found', `${at}：没有包含「${oldText}」的条目`);
           const rest = working.filter((_, i) => i !== pos);
-          working = rest.slice(0, pos).concat([validate(text, cfg, rest, { force: !!(op.force || args.force) })], rest.slice(pos));
+          working = rest.slice(0, pos).concat([validate(text, cfg, rest, { force: !!(op.force || args.force), capacityGate: overflowPolicy(key) === 'refuse' })], rest.slice(pos));
           plan.push(action);
         } else {
           die('unknown_action', `${at}：未知动作「${action}」（应为 add/replace/remove）`);
         }
       } catch (e) {
-        const policyCodes = ['structured_content', 'domain_details', 'dead_reference', 'dead_pointer', 'unindexed_detail', 'project_pileup', 'too_long'];
+        const policyCodes = ['structured_content', 'domain_details', 'dead_reference', 'dead_pointer', 'unindexed_detail', 'project_pileup', 'too_long', 'event_without_pointer'];
         if (policyCodes.includes(e.code)) {
           const pid = recordPending(key, text || oldText || '', e);
           e.extra = { ...(e.extra || {}), pending_id: pid, hints: ['force', 'drop'] };
@@ -729,7 +743,7 @@ function cmdReplace(args) {
       const dup = policy.findDuplicate(args.text, { [key]: rest, [otherKey]: otherEntries }, args.match);
       if (dup) die(dup.reason, dup.detail, { suggestions: dup.suggestions || [] });
     }
-    const t = validate(args.text, cfg, rest, { force: !!args.force, allowOverflow: true });
+    const t = validate(args.text, cfg, rest, { force: !!args.force, allowOverflow: true, capacityGate: overflowPolicy(key) === 'refuse' });
     const replaced = entries.slice(0, idx).concat([t], entries.slice(idx + 1));
     const fitted = archiveToFit(abs, cfg, replaced, key);
     atomicWrite(abs, fitted.kept.join(SEP) + '\n');
@@ -832,7 +846,8 @@ function lastAuditTotal(fileKey) {
 
 async function cmdDoctor(args) {
   // 默认自动分诊（只在真的有 scope_leak 时才调 LLM，最多 8 条）；--no-classify 关闭
-  const classifyWanted = !(args && args.no_classify);
+  // 注意 parseArgs 把连字符参数存成 'no-classify'，两种写法都认（2026-12-01）
+  const classifyWanted = !(args && (args.no_classify || args['no-classify']));
   const leaks = [];
   const issues = [];
   const add = (level, check, detail) => issues.push({ level, check, detail });
@@ -880,7 +895,8 @@ async function cmdDoctor(args) {
       }
     });
   }
-  // 2c) 可选：被拦的存量条目交给 LLM 分诊（--classify，默认不跑，避免无谓 token）
+  // 2c) 可选：被拦的存量条目交给 LLM 分诊（默认会跑，最多 8 条；--no-classify 关闭）
+  // 注意：cron/工具路径应显式传 --no-classify，否则 scope_leak 会触发 LLM 计费。
   if (classifyWanted && leaks.length) {
     const triage = [];
     for (const f of leaks.slice(0, 8)) {
@@ -915,6 +931,87 @@ async function cmdDoctor(args) {
     }
   }
 
+  // 5) 容量：不是等到 100% 才报警（2026-12-01）
+  for (const [key, cfg] of Object.entries(RULES.files)) {
+    if (cfg.writable === false) continue;
+    const abs = path.join(ROOT, cfg.path);
+    if (!fs.existsSync(abs)) continue;
+    const u = usage(abs, cfg);
+    const r = cfg.char_limit ? u.chars / cfg.char_limit : 0;
+    const warnR = Number(cfg.warn_ratio != null ? cfg.warn_ratio : 0.85);
+    const errR = Number(cfg.error_ratio != null ? cfg.error_ratio : 0.95);
+    const pct = Math.round(r * 100);
+    if (r > errR) add('error', 'capacity', `${key} ${u.chars}/${cfg.char_limit}（${pct}%），超过 error_ratio ${Math.round(errR * 100)}%`);
+    else if (r > warnR) add('warn', 'capacity', `${key} ${u.chars}/${cfg.char_limit}（${pct}%），超过 warn_ratio ${Math.round(warnR * 100)}%`);
+  }
+  // 5b) 作用域容量
+  if (fs.existsSync(SCOPES_DIR)) {
+    const lim = Number(SCOPES.char_limit || 1000);
+    for (const f of fs.readdirSync(SCOPES_DIR)) {
+      if (!f.endsWith('.md')) continue;
+      const n = cpLen(readEntries(path.join(SCOPES_DIR, f)).entries.join(SEP));
+      if (lim && n / lim > 0.85) add('warn', 'scope_capacity', `${f} ${n}/${lim}（${Math.round((n / lim) * 100)}%）`);
+    }
+  }
+
+  // 6) 技能目录体量（name+description 近似；两宿主实际格式略不同）
+  try {
+    const catalog = skillCatalog(500);
+    const total = catalog.reduce((s, x) => s + cpLen(x.name) + 2 + cpLen(x.desc) + 1, 0);
+    const cSoft = Number((RULES.limits && RULES.limits.catalog_soft_chars) || 12000);
+    const cHard = Number((RULES.limits && RULES.limits.catalog_hard_chars) || 24000);
+    const top = catalog.slice().sort((a, b) => cpLen(b.desc) - cpLen(a.desc)).slice(0, 5)
+      .map((x) => `${x.name}:${cpLen(x.desc)}`).join('，');
+    issues.push({
+      level: total > cHard ? 'error' : total > cSoft ? 'warn' : 'info',
+      check: 'catalog',
+      detail: `技能目录 ${catalog.length} 条 ≈${total} 字符（soft=${cSoft}/hard=${cHard}）；最长描述：${top}`,
+    });
+  } catch { /* 目录读失败不影响其它检查 */ }
+
+  // 7) records 使用量
+  try {
+    const corpus = [];
+    for (const cfg of Object.values(RULES.files)) {
+      const abs = path.join(ROOT, cfg.path);
+      if (fs.existsSync(abs)) corpus.push(fs.readFileSync(abs, 'utf8'));
+    }
+    if (fs.existsSync(SCOPES_DIR)) {
+      for (const f of fs.readdirSync(SCOPES_DIR)) {
+        if (f.endsWith('.md')) corpus.push(fs.readFileSync(path.join(SCOPES_DIR, f), 'utf8'));
+      }
+    }
+    const n = corpus.join('\n').split('\n').filter((l) => /memories[\/\\]records[\/\\]/.test(l)).length;
+    issues.push({ level: 'info', check: 'records', detail: `指向 memories/records 的条目：${n}` });
+  } catch { /* ignore */ }
+
+  // 7b) cron/schedule 登记表（Phase 3）
+  try {
+    const reg = path.join(ROOT, '.brain', 'registry', 'cron.json');
+    if (!fs.existsSync(reg)) {
+      add('warn', 'cron_registry', '没有定时任务登记表：ops/cron-registry.py 没跑过');
+    } else {
+      const ageH = (Date.now() - fs.statSync(reg).mtimeMs) / 3600000;
+      if (ageH > 48) {
+        add('warn', 'cron_registry', `定时任务登记表 ${ageH.toFixed(1)}h 未更新（>48h）`);
+      } else {
+        const j = JSON.parse(fs.readFileSync(reg, 'utf8'));
+        issues.push({ level: 'info', check: 'cron_registry', detail: `定时任务 ${j.count || 0} 个（更新于 ${j.updated_at || '?'}）` });
+      }
+    }
+  } catch { /* ignore */ }
+
+  // 8) 体检新鲜度：由宿主中立调度（cron）写 doctor-last.json
+  try {
+    const rep = path.join(ROOT, '.brain', 'reports', 'doctor-last.json');
+    const staleH = Number((RULES.limits && RULES.limits.doctor_stale_hours) || 36);
+    if (!fs.existsSync(rep)) add('warn', 'doctor_stale', `没有 ${path.relative(ROOT, rep)}：没有调度在跑 doctor`);
+    else {
+      const ageH = (Date.now() - fs.statSync(rep).mtimeMs) / 3600000;
+      if (ageH > staleH) add('warn', 'doctor_stale', `上次 doctor ${ageH.toFixed(1)} 小时前（>${staleH}h）`);
+    }
+  } catch { /* ignore */ }
+
   return {
     ok: !issues.some((i) => i.level === 'error'),
     counts: { error: issues.filter((i) => i.level === 'error').length, warn: issues.filter((i) => i.level === 'warn').length },
@@ -944,8 +1041,9 @@ function cmdScope() {
 
 // ---------------------------------------------------------------- classify（拦截后的 LLM 分诊）
 // 设计与提示词见 .brain/prompts/classify.md；凭据只从环境变量取，brain 不存 key。
-function skillCatalog() {
+function skillCatalog(maxDesc = 70) {
   const out = [];
+  const cap = Number(maxDesc) > 0 ? Number(maxDesc) : 70;
   const skillsDir = path.join(ROOT, 'skills');
   const scan = (dir, depth) => {
     let items = [];
@@ -957,9 +1055,9 @@ function skillCatalog() {
       if (fs.existsSync(skillFile)) {
         let desc = '';
         try {
-          const head = fs.readFileSync(skillFile, 'utf8').slice(0, 600);
+          const head = fs.readFileSync(skillFile, 'utf8').slice(0, 1000);
           const m = head.match(/^description:\s*(.+)$/m);
-          desc = m ? m[1].trim().replace(/^["']|["']$/g, '').slice(0, 70) : '';
+          desc = m ? m[1].trim().replace(/^["']|["']$/g, '').slice(0, cap) : '';
         } catch { /* 缺描述不影响候选 */ }
         out.push({ name: it.name, desc });
       } else if (depth > 0) scan(abs, depth - 1);
@@ -1000,9 +1098,24 @@ function rankCandidates(text, catalog, limit = 6) {
   return useful.length ? useful : ranked.slice(0, 3);
 }
 
+function _readKeyFile() {
+  const candidates = [
+    process.env.BRAIN_LLM_KEY_FILE,
+    path.join(ROOT, '.brain', 'secrets', 'llm.key'),
+    path.join(ROOT, '.brain', 'llm.key'),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      const v = fs.readFileSync(p, 'utf8').trim();
+      if (v) return v;
+    } catch { /* try next */ }
+  }
+  return '';
+}
+
 function llmSettings() {
   const cfg = (RULES.llm || {});
-  const key = process.env[cfg.api_key_env || 'BRAIN_LLM_KEY'] || process.env.DEEPSEEK_API_KEY || '';
+  const key = process.env[cfg.api_key_env || 'BRAIN_LLM_KEY'] || process.env.DEEPSEEK_API_KEY || _readKeyFile() || '';
   return {
     base_url: (process.env.BRAIN_LLM_BASE_URL || cfg.base_url || 'https://api.deepseek.com/v1').replace(/\/$/, ''),
     model: process.env.BRAIN_LLM_MODEL || cfg.model || 'deepseek-flash',
@@ -1084,7 +1197,7 @@ async function cmdClassify(args) {
   catch { return { ok: false, reason: 'bad_json', detail: raw.slice(0, 200) }; }
   const decision = String(parsed.decision || '').trim();
   const target = String(parsed.target || '').trim();
-  const allowed = new Set(['skill', 'skill_new', 'scope', 'contract', 'user', 'memory', 'drop']);
+  const allowed = new Set(['skill', 'skill_new', 'scope', 'contract', 'user', 'memory', 'drop', 'journal', 'todo', 'cron', 'docs']);
   const problems = [];
   if (!allowed.has(decision)) problems.push(`decision 非法：${decision}`);
   if ((decision === 'skill' || decision === 'skill_new') && !target) problems.push('缺 target');

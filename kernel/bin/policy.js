@@ -12,6 +12,29 @@
 const fs = require('fs');
 const path = require('path');
 
+// 目标技能表（2026-12-02 P2）：rules.yaml 的 YAML 子集不支持对象数组，
+// 因此单开 JSON；policy.route 在 hint 前匹配，返回目标技能。仍由 routing.mode 控制是否提示/拦截。
+let TARGETS = [];
+try {
+  TARGETS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'routing.targets.json'), 'utf8'));
+  if (!Array.isArray(TARGETS)) TARGETS = [];
+} catch { TARGETS = []; }
+
+function targetHint(t) {
+  const lower = String(t || '').toLowerCase();
+  for (const item of TARGETS) {
+    if (!item || item.layer !== 'skill' || !item.target) continue;
+    const hit = (item.patterns || []).some((p) => lower.includes(String(p).toLowerCase()));
+    if (!hit) continue;
+    if (Array.isArray(item.cues) && item.cues.length) {
+      const cue = item.cues.some((p) => lower.includes(String(p).toLowerCase()));
+      if (!cue) continue;
+    }
+    return { layer: 'skill', target: String(item.target), reason: 'target_match', confidence: Number(item.confidence || 0.8) };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- 硬规则（无条件拦）
 // 凭据 / IP / 端口：MEMORY.md 每轮全量注入给模型供应商，短行里的密码同样出网。
 const HARD_DOMAIN_PATTERNS = [
@@ -33,7 +56,7 @@ const PILEUP_DENY = new Set([
 //   skill:<name>                       → skills/**/<name>/SKILL.md
 //   file:<path> / → <path>             → 相对 brain 根，必须落在 pointer.roots 之下且存在
 const SKILL_REF_RE = /(?:详见|参见|见|see)\s+skill\s*[:：]?\s*([\p{L}\p{N}_-]+)/giu;
-const FILE_REF_RE = /(?:详见|参见|见|see|→|->)\s*(?:file\s*[:：]\s*)?((?:memories|skills)[/\\][^\s，。；、,;()（）「」]+?\.md)/giu;
+const FILE_REF_RE = /(?:详见|参见|见|see|→|->)\s*(?:file\s*[:：]\s*)?((?:memories|skills|docs)[/\\][^\s，。；、,;()（）「」]+?\.md)/giu;
 
 function findPointers(text) {
   const out = [];
@@ -210,6 +233,21 @@ function checkPolicy(content, opts = {}) {
     return { ok: false, reason: 'structured_content', detail: `一条索引最多一个指针，当前 ${pointers.length} 个`, suggestions: buildSuggestions(text, 'structured') };
   }
 
+  // 事件/流水类：无指针即拒（事件不是记忆；压成「结论 + 一个指针」即可作为索引放行）
+  const eventRes = (opts.eventPatterns || [])
+    .map((s) => { try { return new RegExp(String(s)); } catch { return null; } })
+    .filter(Boolean);
+  if (eventRes.length) {
+    const hit = eventRes.find((re) => re.test(text));
+    if (hit) {
+      return {
+        ok: false, reason: 'event_without_pointer',
+        detail: `事件/流水类内容（命中「${hit.source}」）：请写进审计/todo-ledger，或压成「一句话结论 + 一个指针」`,
+        suggestions: buildSuggestions(text, 'event'),
+      };
+    }
+  }
+
   // ① 短自包含事实：单行、够短
   if (/\r?\n/.test(text)) {
     return { ok: false, reason: 'unindexed_detail', detail: '多行内容没有指针：正文应进 references/ 或 memories/records/，记忆只留一行', suggestions: buildSuggestions(text, 'unindexed_detail') };
@@ -288,6 +326,9 @@ function route(text, fileKey, rules) {
   if (/见\s*skill|详见|see\s+skill|file:/i.test(t)) {
     return { layer: 'memory', reason: 'pointer', confidence: 1 };
   }
+  // P2：明确的领域任务优先落到目标技能（actionable 目标表）
+  const target = targetHint(t);
+  if (target) return target;
   const codes = Array.isArray(cfg.project_codes) ? cfg.project_codes : [];
   const prefs = Array.isArray(cfg.preference_patterns) ? cfg.preference_patterns : [];
   const codeHit = codes.find((c) => c && t.includes(c));
@@ -298,6 +339,18 @@ function route(text, fileKey, rules) {
 
   if (codeHit && (detailSig || t.length > 80)) {
     return { layer: 'skill', reason: 'project_detail', code: codeHit, confidence: 0.7 };
+  }
+  if (/今天|本次|刚才|昨天|已修|已改|已上线|跑通/.test(t)) {
+    return { layer: 'journal', reason: 'event', confidence: 0.6 };
+  }
+  if (codeHit && /装了|安装|插件|profile|会话|实例/.test(t)) {
+    return { layer: 'scope', reason: 'instance_state', code: codeHit, confidence: 0.65 };
+  }
+  if (/每天|每周|定时|提醒|cron|schedule|周期/i.test(t)) {
+    return { layer: 'cron', reason: 'schedule', confidence: 0.55 };
+  }
+  if (/进度|当前阶段|还在做|待办|下一步/.test(t)) {
+    return { layer: 'todo', reason: 'progress', confidence: 0.5 };
   }
   if (!codeHit && idHit && t.length <= 220) {
     return { layer: 'user', reason: 'identity', confidence: 0.7 };

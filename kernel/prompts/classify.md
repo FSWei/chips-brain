@@ -10,12 +10,15 @@
 
 判据优先级（自上而下，命中即停）：
 
-1. **时间性事件**（某天做了某事、某次提交、今天发现）→ `drop`。这类只该进 DEVLOG/会话历史，记忆里不留。
-2. **单实体细节**（只对某个项目/宿主/工具/平台有意义的具体坐标、配置、怪癖）→ `skill`；该实体没有技能时才 `scope`。
-3. **可复用的做法/流程/踩坑**（换一个项目仍然成立）→ `skill`。
-4. **跨项目的硬性约定**（怎么做、禁止什么、交付口径）→ `contract`。
-5. **关于使用者本人的稳定事实**（身份、口味、习惯）→ `user`。
-6. **真正的跨项目环境事实**（本机通用能力、全局工具怪癖）→ `memory`，且必须压成 ≤80 字符且不需要指针。
+1. **时间性事件/流水**（某天做了某事、某次提交、今天发现）→ `journal`（或 `drop`：只该进 DEVLOG/会话历史时）。这类不进记忆。
+2. **进度/承诺**（做到哪一步、下一步、待办）→ `todo`（todo-ledger）。
+3. **周期/提醒**（每天/每周/定时/到点提醒）→ `cron`（cron/schedule 任务）。
+4. **单实体细节**（只对某个项目/宿主/工具/平台有意义的具体坐标、配置、怪癖）→ `skill`；该实体没有技能时才 `scope`。
+5. **可复用的做法/流程/踩坑**（换一个项目仍然成立）→ `skill`。
+6. **设计决策/取舍**（选了 A 不选 B、为什么、怎么回滚）→ `docs`（docs/ 或技能 references/decisions.md）。
+7. **跨项目的硬性约定**（怎么做、禁止什么、交付口径）→ `contract`。
+8. **关于使用者本人的稳定事实**（身份、口味、习惯）→ `user`。
+9. **真正的跨项目环境事实**（本机通用能力、全局工具怪癖）→ `memory`，且必须压成 ≤80 字符且不需要指针。
 
 改写要求：
 
@@ -28,8 +31,8 @@
 输出 JSON，字段固定：
 
 ```json
-{"decision":"skill|skill_new|scope|contract|user|memory|drop",
- "target":"技能名或 scope 代号，drop 时为空字符串",
+{"decision":"skill|skill_new|scope|contract|user|memory|drop|journal|todo|cron|docs",
+ "target":"技能名 / scope 代号 / 任务名 / 文档路径，drop 时为空字符串",
  "index_line":"可落盘的一行文本；drop 时为 null",
  "why":"一句话，≤40 字，说明判据",
  "confidence":0.0}
@@ -53,7 +56,11 @@
 
 输入：`{"file":"MEMORY.md","reason":"unindexed_detail","text":"今天 11:20 把服务器的 nginx 配置改成 gzip on，并重启了服务","candidates":{"skills":[],"scopes":[]},"limits":{"entry_max":150}}`
 
-输出：`{"decision":"drop","target":"","index_line":null,"why":"一次性操作记录，属事件不属记忆","confidence":0.95}`
+输出：`{"decision":"journal","target":"","index_line":null,"why":"一次性操作记录，属事件不属记忆","confidence":0.95}`
+
+输入：`{"file":"MEMORY.md","reason":"unindexed_detail","text":"每天早上 9 点检查一下博客证书有没有过期","candidates":{"skills":["web-ops"],"scopes":[]},"limits":{"entry_max":150}}`
+
+输出：`{"decision":"cron","target":"blog-cert-check","index_line":"博客证书巡检见 cron blog-cert-check","why":"周期性提醒应建定时任务","confidence":0.88}`
 
 ## User
 
