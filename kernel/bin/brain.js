@@ -399,6 +399,10 @@ function cmdAppend(args) {
     const leak = scopeLeak(args.text);
     if (leak) die('scope_leak', `「${leak}」是项目专属内容，请写 scope:<代号>（memories/scopes/<代号>.md）或项目 skill，不要进全局文件`);
   }
+  if (args.text && !args.force) {
+    const rg = routeGuard(key, args.text);
+    if (rg) die(rg.error, rg.detail, rg.route);
+  }
   acquireLock();
   try {
     const { entries } = readEntries(abs);
@@ -538,8 +542,7 @@ function routeHint(key, text) {
   if (!r) return null;
   const target = key === 'USER.md' ? 'user' : key === 'CONTRACT.md' ? 'contract' : key.startsWith('scopes/') ? 'scope' : 'memory';
   if (r.layer === target) return null;
-  if (key === 'USER.md' && r.layer === 'skill') return null;
-  const tips = {
+  if (key === 'USER.md' && r.layer === 'skill') return null;  const tips = {
     user: '这是身份/口味画像，建议写 USER.md（只给 Hermes 注入）',
     contract: '这是协作契约（怎么干活），建议写 CONTRACT.md（两个宿主都注入）',
     memory: '这是环境事实，建议写进 MEMORY',
@@ -550,6 +553,28 @@ function routeHint(key, text) {
     journal: '这是事件/流水类内容，建议写审计或 records 的 progress 段，记忆只留结论',
   };
   return { layer: r.layer, target: r.target, reason: r.reason, confidence: r.confidence, mode, tip: tips[r.layer] || '' };
+}
+
+// enforce 模式下：已知应归属 skill/scope/cron/todo/journal 的内容，拒绝写全局。
+function routeGuard(key, text) {
+  const mode = String((RULES.routing || {}).mode || 'off');
+  if (mode !== 'enforce') return null;
+  const hint = routeHint(key, text);
+  if (!hint) return null;
+  if (!['skill', 'scope'].includes(hint.layer)) return null;
+  // 只硬拦明确的“项目/领域技能”清单；泛匹配（如 Git/Gitee、UTF-8、GUI）仍只提示。
+  // 新项目要硬拦时，把它的 skill 名加入 rules.routing.enforce_targets。
+  if (hint.layer === 'skill') {
+    const enabled = new Set((RULES.routing || {}).enforce_targets || []);
+    if (!enabled.has(hint.target)) return null;
+  }
+  return {
+    ok: false,
+    error: 'route_required',
+    reason: 'route_required',
+    detail: `这条内容应写 ${hint.layer}:${hint.target || ''}，不能写 ${key}；${hint.tip || ''}`,
+    route: hint,
+  };
 }
 
 // ------------------------------------------------------------------ check (查询式)
@@ -618,6 +643,10 @@ function cmdApplyOps(args) {
             if (leak) die('scope_leak', `${at}：「${leak}」是项目专属内容，写 scope:<代号> 或项目 skill`);
           }
           if (!op.force && !args.force) {
+            const rg = routeGuard(key, text);
+            if (rg) die(rg.error, `${at}：${rg.detail}`, rg.route);
+          }
+          if (!op.force && !args.force) {
             const exact = exactDupAcross(others, text);
             if (exact) die('duplicate', `${at}：已存在于 ${exact.file}：${exact.entry.slice(0, 60)}`);
             const dup = policy.findDuplicate(text, { ...others, [key]: working });
@@ -637,6 +666,10 @@ function cmdApplyOps(args) {
           if ((key === 'MEMORY.md' || key === 'CONTRACT.md') && !op.force && !args.force) {
             const leak = scopeLeak(text);
             if (leak) die('scope_leak', `${at}：「${leak}」是项目专属内容，写 scope:<代号> 或项目 skill`);
+          }
+          if (!op.force && !args.force) {
+            const rg = routeGuard(key, text);
+            if (rg) die(rg.error, `${at}：${rg.detail}`, rg.route);
           }
           const pos = working.findIndex((e) => e.includes(oldText));
           if (pos < 0) die('not_found', `${at}：没有包含「${oldText}」的条目`);
@@ -1220,6 +1253,7 @@ const API = {
   classify: cmdClassify,
   // 只跑作用域判据，供一致性用例（conformance/scope.jsonl）与调试对齐用
   scopecheck: (args) => ({ ok: true, leak: scopeLeak(String(args.text || '')) }),
+  routeGuard,
   scope: cmdScope,
   activeScope,
   scopeFile,
