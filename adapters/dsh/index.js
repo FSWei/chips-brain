@@ -35,6 +35,7 @@ const SEP_RE = /\r?\n\u00a7\r?\n/;
 const BUDGET = Number(process.env.BRAIN_CONTEXT_BUDGET || 4000);
 const LEASE_CLI = path.join(ROOT, 'ops', 'agent_lease.py');
 const AUDIT_CLI = path.join(ROOT, 'ops', 'session_audit.py');
+const WRITE_REVIEW_CLI = path.join(ROOT, 'ops', 'write_review.py');
 const LEASE_LOG = path.join(ROOT, '.brain', 'runtime', 'dsh-provider-lease.log');
 const INJECTION_FILE = path.join(ROOT, '.brain', 'runtime', 'injection.json');
 const PYTHON = (() => {
@@ -115,6 +116,39 @@ function scheduleAudit() {
   } catch (e) {
     logLease(`audit catch: ${e.message}`);
   }
+}
+
+// 只对“拒绝后”的写入做一次 LLM 建议；不参与正常写入，也不自动落盘。
+function reviewWrite(text, file) {
+  return new Promise((resolve) => {
+    if (String(process.env.BRAIN_WRITE_REVIEW || '').toLowerCase() === 'off') return resolve(null);
+    if (!fs.existsSync(WRITE_REVIEW_CLI)) return resolve(null);
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch {}
+      resolve(v);
+    };
+    const child = spawn(PYTHON, [WRITE_REVIEW_CLI, '--file', String(file || 'MEMORY.md')], {
+      cwd: ROOT,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => finish(null), 9000);
+    child.stdout.on('data', (d) => { out += String(d); if (out.length > 20000) finish(null); });
+    child.on('error', () => { clearTimeout(timer); finish(null); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return finish(null);
+      try {
+        const v = JSON.parse(out.trim());
+        finish(v && v.ok ? v : null);
+      } catch { finish(null); }
+    });
+    try { child.stdin.end(String(text || '')); } catch { finish(null); }
+  });
 }
 
 export const name = 'chips-brain-memory';
@@ -309,9 +343,24 @@ const provider = {
       const lim = limits(target);
       const extra = e.extra || {};
       const pending = extra.pending_id ? `（已登记 pending #${extra.pending_id}；可选 force 强写，或精简后重试）` : '';
+      let msg = `[chips-brain] ${e.code || 'error'}: ${e.message}${pending}`;
+      const route = extra.route || (extra.layer ? extra : null);
+      if (route && route.layer) msg += `｜应写：${route.layer}:${route.target || ''}`;
+      const reviewable = new Set(['unindexed_detail', 'structured_content', 'domain_details', 'event_without_pointer', 'scope_leak', 'dead_reference', 'dead_pointer']);
+      const op = ops.length === 1 ? ops[0] : null;
+      const action = String((op && op.action) || '').toLowerCase();
+      const text = String(op && (op.facts != null ? op.facts : op.content != null ? op.content : '')).trim();
+      if (reviewable.has(String(e.code)) && (action === 'add' || action === 'replace') && text) {
+        const sug = await reviewWrite(text, file);
+        if (sug) {
+          const label = sug.needs_review ? 'needs_review' : (sug.target || 'needs_review');
+          msg += `｜LLM建议：${label}（confidence=${sug.confidence ?? '?'}）`;
+          if (sug.evidence) msg += `｜${String(sug.evidence).slice(0, 120)}`;
+        }
+      }
       return {
         ok: false,
-        message: `[chips-brain] ${e.code || 'error'}: ${e.message}${pending}`,
+        message: msg,
         entries,
         chars: entries.join('\n§\n').length,
         limit: lim.chars,

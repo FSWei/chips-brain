@@ -131,6 +131,35 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(500, {"ok": False, "error": "audit_failed", "detail": str(e)[:200]})
             return
+        if p == "/v1/review":
+            try:
+                sys.path.insert(0, str(ROOT / "ops"))
+                import audit_llm  # noqa: E402
+                import skill_registry  # noqa: E402
+                text = str(body.get("text") or "")[:2000]
+                if not text.strip():
+                    self._send(400, {"ok": False, "error": "text_required"})
+                    return
+                skills = skill_registry.load()
+                names = [s["name"] for s in skills]
+                cands = skill_registry.candidates(text, top_k=8)
+                entry = {"id": "write", "text": text, "candidates": cands}
+                res = audit_llm.classify_unknown([entry], names)
+                target = (res.get("predictions") or {}).get("write", "needs_review")
+                conf = (res.get("confidence") or {}).get("write", 0)
+                ev = (res.get("evidence") or {}).get("write", "")
+                self._send(200, {
+                    "ok": True,
+                    "target": target,
+                    "confidence": conf,
+                    "evidence": ev,
+                    "needs_review": target in ("needs_review", None),
+                    "reason": res.get("reason"),
+                    "usage": res.get("usage") or {},
+                })
+            except Exception as e:
+                self._send(500, {"ok": False, "error": "review_failed", "detail": str(e)[:200]})
+            return
         if p == "/v1/shutdown":
             State.shutdown = True
             self._send(200, {"ok": True, "bye": True})
