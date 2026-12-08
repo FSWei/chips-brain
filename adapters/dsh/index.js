@@ -39,6 +39,21 @@ const WRITE_REVIEW_CLI = path.join(ROOT, 'ops', 'write_review.py');
 const LEASE_LOG = path.join(ROOT, '.brain', 'runtime', 'dsh-provider-lease.log');
 const SESSION_CONTEXT_FILE = path.join(ROOT, '.brain', 'runtime', 'session-context.json');
 let lastSessionContext = null;
+let contextQueue = [];
+const MAX_CONTEXT_QUEUE = 8;
+
+function memoryArgTexts(args) {
+  const out = [];
+  try {
+    const ops = args && Array.isArray(args.operations) ? args.operations : [args];
+    for (const op of ops) {
+      if (!op || typeof op !== 'object') continue;
+      const t = op.facts != null ? op.facts : (op.content != null ? op.content : '');
+      if (typeof t === 'string' && t.trim()) out.push(t.trim().slice(0, 500));
+    }
+  } catch {}
+  return out;
+}
 
 function scopeForCwd(cwd) {
   const codes = (brain.rules && brain.rules.scopes && brain.rules.scopes.codes) || {};
@@ -102,14 +117,39 @@ function captureSession(session, source) {
     const tmp = `${SESSION_CONTEXT_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(context, null, 2), 'utf8');
     fs.renameSync(tmp, SESSION_CONTEXT_FILE);
+    return context;
   } catch {}
+  return null;
 }
 
 function rememberMemoryContext(exec) {
   try {
     const session = (exec && exec.agent && exec.agent.session) || (exec && exec.session);
-    if (session) captureSession(session, 'memory-tool');
+    if (!session) return;
+    const context = captureSession(session, 'memory-tool');
+    if (context) {
+      contextQueue.push({
+        context,
+        texts: memoryArgTexts(exec.arguments),
+        at: Date.now(),
+      });
+      if (contextQueue.length > MAX_CONTEXT_QUEUE) contextQueue = contextQueue.slice(-MAX_CONTEXT_QUEUE);
+    }
   } catch {}
+}
+
+function contextForOps(ops) {
+  const texts = (Array.isArray(ops) ? ops : []).map((op) => String(
+    op && (op.facts != null ? op.facts : (op.content != null ? op.content : '')) || ''
+  ).trim()).filter(Boolean);
+  const now = Date.now();
+  for (let i = contextQueue.length - 1; i >= 0; i--) {
+    const item = contextQueue[i];
+    if (!item || now - item.at > 30000) continue;
+    if (!texts.length) return item.context;
+    if (item.texts.some((t) => texts.some((x) => x.includes(t) || t.includes(x)))) return item.context;
+  }
+  return lastSessionContext;
 }
 const INJECTION_FILE = path.join(ROOT, '.brain', 'runtime', 'injection.json');
 const PYTHON = (() => {
@@ -426,7 +466,7 @@ const provider = {
       const action = String((op && op.action) || '').toLowerCase();
       const text = String(op && (op.facts != null ? op.facts : op.content != null ? op.content : '')).trim();
       if (reviewable.has(String(e.code)) && (action === 'add' || action === 'replace') && text) {
-        const sug = await reviewWrite(text, file, lastSessionContext);
+        const sug = await reviewWrite(text, file, contextForOps(ops));
         if (sug) {
           const label = sug.needs_review ? 'needs_review' : (sug.target || 'needs_review');
           msg += `｜LLM建议：${label}（confidence=${sug.confidence ?? '?'}）`;

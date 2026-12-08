@@ -95,6 +95,11 @@ def review(text: str, file: str = "MEMORY.md", context: dict | None = None) -> d
     return _req("POST", "/v1/review", {"text": str(text or "")[:2000], "file": file, "context": context or {}}, timeout=30)
 
 
+def context(text: str, context: dict | None = None) -> dict:
+    ensure()
+    return _req("POST", "/v1/context", {"text": str(text or "")[:2000], "context": context or {}}, timeout=30)
+
+
 def shutdown() -> dict:
     return _req("POST", "/v1/shutdown", {})
 

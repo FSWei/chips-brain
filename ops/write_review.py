@@ -42,10 +42,14 @@ def main() -> int:
     out = context_route.route(text, ctx)
     if out is None:
         try:
-            r = sc.review(text, args.file, ctx)
-            out = r if isinstance(r, dict) else {"ok": False, "error": "bad_response"}
+            r = sc.context(text, ctx)
+            body = r.get("result") if isinstance(r, dict) and isinstance(r.get("result"), dict) else r
+            out = body if isinstance(body, dict) else {"ok": False, "error": "bad_response"}
+            if isinstance(out, dict) and "decision" in out and "target" not in out:
+                out["target"] = "needs_review"
+            out["needs_review"] = out.get("target") in (None, "needs_review")
         except Exception as e:
-            out = {"ok": False, "error": str(e)[:200], "needs_review": True}
+            out = {"ok": False, "error": str(e)[:200], "needs_review": True, "target": "needs_review"}
     else:
         out = {"ok": True, **out, "needs_review": out.get("target") in (None, "needs_review")}
     out["context"] = {k: ctx.get(k) for k in ("host", "session_id", "cwd", "scope", "source") if k in ctx}

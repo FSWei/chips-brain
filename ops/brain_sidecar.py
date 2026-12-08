@@ -131,6 +131,19 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(500, {"ok": False, "error": "audit_failed", "detail": str(e)[:200]})
             return
+        if p == "/v1/context":
+            try:
+                sys.path.insert(0, str(ROOT / "ops"))
+                import context_llm  # noqa: E402
+                text = str(body.get("text") or "")[:2000]
+                if not text.strip():
+                    self._send(400, {"ok": False, "error": "text_required"})
+                    return
+                res = context_llm.classify(text, body.get("context") or {})
+                self._send(200, {"ok": True, "result": res})
+            except Exception as e:
+                self._send(500, {"ok": False, "error": "context_failed", "detail": str(e)[:200]})
+            return
         if p == "/v1/review":
             try:
                 sys.path.insert(0, str(ROOT / "ops"))
