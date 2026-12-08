@@ -51,10 +51,38 @@ function scopeForCwd(cwd) {
   return '';
 }
 
+function messageText(data) {
+  try {
+    const msg = data && (data.message || data);
+    const c = msg && msg.content;
+    if (typeof c === 'string') return c.trim();
+    if (Array.isArray(c)) {
+      return c.map((b) => (typeof b === 'string' ? b : (b && (b.text || b.content)) || '')).join(' ').trim();
+    }
+    if (c && typeof c === 'object' && typeof c.text === 'string') return c.text.trim();
+  } catch {}
+  return '';
+}
+
+function recentUserMessages(session, limit = 2) {
+  const out = [];
+  try {
+    const nodes = session && session.surface && session.surface.nodes ? session.surface.nodes : [];
+    for (let i = nodes.length - 1; i >= 0 && out.length < limit; i--) {
+      const e = session && typeof session.eventAt === 'function' ? session.eventAt(nodes[i]) : null;
+      if (!e || e.type !== 'user/message') continue;
+      const text = messageText(e.data || {});
+      if (text) out.unshift(text.slice(0, 300));
+    }
+  } catch {}
+  return out;
+}
+
 function captureSession(session, source) {
   try {
     if (!session || !session.header) return;
     const cwd = String(session.header.cwd || '');
+    const recent = recentUserMessages(session);
     const context = {
       host: 'dsh',
       session_id: String(session.id || ''),
@@ -64,6 +92,8 @@ function captureSession(session, source) {
       origin: String(session.header.origin || ''),
       delegation_depth: Number(session.header.delegationDepth || 0),
       agent_preset: String(session.header.agentPreset || ''),
+      topic: recent.length ? recent[recent.length - 1].slice(0, 200) : '',
+      recent_user: recent,
       source,
       updated: new Date().toISOString(),
     };

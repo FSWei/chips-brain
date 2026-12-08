@@ -143,7 +143,18 @@ class Handler(BaseHTTPRequestHandler):
                 skills = skill_registry.load()
                 names = [s["name"] for s in skills]
                 cands = skill_registry.candidates(text, top_k=8)
-                entry = {"id": "write", "text": text, "candidates": cands}
+                context = body.get("context") or {}
+                bits = []
+                for k in ("host", "cwd", "scope", "topic"):
+                    v = str(context.get(k) or "").strip()
+                    if v:
+                        bits.append(f"{k}={v[:200]}")
+                recent = context.get("recent_user") or []
+                if isinstance(recent, list) and recent:
+                    bits.append("recent_user=" + " | ".join(str(x)[:160] for x in recent[-2:]))
+                ctx_note = ("[session context] " + "; ".join(bits)) if bits else ""
+                entry_text = (ctx_note + "\n" + text).strip()[:2200]
+                entry = {"id": "write", "text": entry_text, "candidates": cands}
                 res = audit_llm.classify_unknown([entry], names)
                 target = (res.get("predictions") or {}).get("write", "needs_review")
                 conf = (res.get("confidence") or {}).get("write", 0)
