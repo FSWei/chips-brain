@@ -66,15 +66,35 @@ function scopeForCwd(cwd) {
   return '';
 }
 
+function cleanUserText(text) {
+  let t = String(text || '');
+  try {
+    // DSH 会把系统提醒/时间戳和用户输入放在同一个 user message 里，主题只保留真正用户文本。
+    t = t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ');
+    t = t.split(/\r?\n/).filter((line) => {
+      const s = line.trim();
+      if (!s) return false;
+      if (/^Time sampled\b/i.test(s)) return false;
+      if (/^Browser time zone\b/i.test(s)) return false;
+      if (/^Elapsed since\b/i.test(s)) return false;
+      if (/^Current working directory\b/i.test(s)) return false;
+      if (/^Current DSH file policy\b/i.test(s)) return false;
+      if (/^Current DeepSeek Harness\b/i.test(s)) return false;
+      return true;
+    }).join('\n');
+  } catch {}
+  return t.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function messageText(data) {
   try {
     const msg = data && (data.message || data);
     const c = msg && msg.content;
-    if (typeof c === 'string') return c.trim();
+    if (typeof c === 'string') return cleanUserText(c);
     if (Array.isArray(c)) {
-      return c.map((b) => (typeof b === 'string' ? b : (b && (b.text || b.content)) || '')).join(' ').trim();
+      return cleanUserText(c.map((b) => (typeof b === 'string' ? b : (b && (b.text || b.content)) || '')).join(' '));
     }
-    if (c && typeof c === 'object' && typeof c.text === 'string') return c.text.trim();
+    if (c && typeof c === 'object' && typeof c.text === 'string') return cleanUserText(c.text);
   } catch {}
   return '';
 }
