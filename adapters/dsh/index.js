@@ -37,6 +37,50 @@ const LEASE_CLI = path.join(ROOT, 'ops', 'agent_lease.py');
 const AUDIT_CLI = path.join(ROOT, 'ops', 'session_audit.py');
 const WRITE_REVIEW_CLI = path.join(ROOT, 'ops', 'write_review.py');
 const LEASE_LOG = path.join(ROOT, '.brain', 'runtime', 'dsh-provider-lease.log');
+const SESSION_CONTEXT_FILE = path.join(ROOT, '.brain', 'runtime', 'session-context.json');
+let lastSessionContext = null;
+
+function scopeForCwd(cwd) {
+  const codes = (brain.rules && brain.rules.scopes && brain.rules.scopes.codes) || {};
+  const p = String(cwd || '').replace(/\\/g, '/').toLowerCase();
+  if (!p) return '';
+  for (const [code, root] of Object.entries(codes)) {
+    const r = String(root || '').replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+    if (r && (p === r || p.startsWith(r + '/'))) return code;
+  }
+  return '';
+}
+
+function captureSession(session, source) {
+  try {
+    if (!session || !session.header) return;
+    const cwd = String(session.header.cwd || '');
+    const context = {
+      host: 'dsh',
+      session_id: String(session.id || ''),
+      cwd,
+      scope: scopeForCwd(cwd),
+      parent_session: String(session.header.parentSession || ''),
+      origin: String(session.header.origin || ''),
+      delegation_depth: Number(session.header.delegationDepth || 0),
+      agent_preset: String(session.header.agentPreset || ''),
+      source,
+      updated: new Date().toISOString(),
+    };
+    lastSessionContext = context;
+    fs.mkdirSync(path.dirname(SESSION_CONTEXT_FILE), { recursive: true });
+    const tmp = `${SESSION_CONTEXT_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(context, null, 2), 'utf8');
+    fs.renameSync(tmp, SESSION_CONTEXT_FILE);
+  } catch {}
+}
+
+function rememberMemoryContext(exec) {
+  try {
+    const session = (exec && exec.agent && exec.agent.session) || (exec && exec.session);
+    if (session) captureSession(session, 'memory-tool');
+  } catch {}
+}
 const INJECTION_FILE = path.join(ROOT, '.brain', 'runtime', 'injection.json');
 const PYTHON = (() => {
   const env = process.env.DSH_PYTHON || process.env.BRAIN_PYTHON;
@@ -713,6 +757,7 @@ function registerGuard(tctx) {
   // 1) 可重排策略层：内核文档指定的部署策略位，有 deny 分支。
   tctx.on('tools/pre-execute', async (exec, next) => {
     try {
+      rememberMemoryContext(exec);
       const verdict = writeGuardVerdict(exec && exec.name, exec && exec.arguments);
       if (verdict) return { kind: 'deny', reason: verdict.reason, info: verdict.info };
     } catch { /* fail-open：守卫自己出错时不拖垮会话 */ }
@@ -723,6 +768,7 @@ function registerGuard(tctx) {
     () =>
       tctx.tools.guard((exec) => {
         try {
+          rememberMemoryContext(exec);
           const verdict = writeGuardVerdict(exec && exec.name, exec && exec.arguments);
           return verdict ? { reason: verdict.reason, info: verdict.info } : undefined;
         } catch {
@@ -760,7 +806,13 @@ function registerCommands(cctx) {
 export function apply(ctx) {
   logLease(`apply on=${typeof ctx.on}`);
   if (typeof ctx.on === 'function') {
-    ctx.on('agent/created', (payload) => lease('start', payload?.agent?.id));
+    ctx.on('session/created', (session) => captureSession(session, 'session/created'));
+    ctx.on('session/disposed', (session) => captureSession(session, 'session/disposed'));
+    ctx.on('agent/created', (payload) => {
+      const session = payload && payload.agent && payload.agent.session;
+      if (session) captureSession(session, 'agent/created');
+      lease('start', payload?.agent?.id);
+    });
     ctx.on('agent/disposed', (payload) => {
       lease('stop', payload?.agent?.id);
       scheduleAudit();
