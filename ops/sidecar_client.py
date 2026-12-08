@@ -90,9 +90,9 @@ def audit(entries: list[dict], catalog: list[str] | None = None) -> dict:
     return _req("POST", "/v1/audit", {"entries": entries[:20], "catalog": (catalog or [])[:80]}, timeout=60)
 
 
-def review(text: str, file: str = "MEMORY.md") -> dict:
+def review(text: str, file: str = "MEMORY.md", context: dict | None = None) -> dict:
     ensure()
-    return _req("POST", "/v1/review", {"text": str(text or "")[:2000], "file": file}, timeout=30)
+    return _req("POST", "/v1/review", {"text": str(text or "")[:2000], "file": file, "context": context or {}}, timeout=30)
 
 
 def shutdown() -> dict:

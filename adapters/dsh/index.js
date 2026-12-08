@@ -163,7 +163,7 @@ function scheduleAudit() {
 }
 
 // 只对“拒绝后”的写入做一次 LLM 建议；不参与正常写入，也不自动落盘。
-function reviewWrite(text, file) {
+function reviewWrite(text, file, context) {
   return new Promise((resolve) => {
     if (String(process.env.BRAIN_WRITE_REVIEW || '').toLowerCase() === 'off') return resolve(null);
     if (!fs.existsSync(WRITE_REVIEW_CLI)) return resolve(null);
@@ -177,6 +177,7 @@ function reviewWrite(text, file) {
     };
     const child = spawn(PYTHON, [WRITE_REVIEW_CLI, '--file', String(file || 'MEMORY.md')], {
       cwd: ROOT,
+      env: { ...process.env, BRAIN_WRITE_CONTEXT: JSON.stringify(context || {}) },
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     });
@@ -395,7 +396,7 @@ const provider = {
       const action = String((op && op.action) || '').toLowerCase();
       const text = String(op && (op.facts != null ? op.facts : op.content != null ? op.content : '')).trim();
       if (reviewable.has(String(e.code)) && (action === 'add' || action === 'replace') && text) {
-        const sug = await reviewWrite(text, file);
+        const sug = await reviewWrite(text, file, lastSessionContext);
         if (sug) {
           const label = sug.needs_review ? 'needs_review' : (sug.target || 'needs_review');
           msg += `｜LLM建议：${label}（confidence=${sug.confidence ?? '?'}）`;
