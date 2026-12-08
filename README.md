@@ -151,6 +151,10 @@ python3 ~/agent-brain/ops/brain_inject.py status --host codex
 - 关闭只停 system prompt 注入，memory/scope 写入、doctor、audit、sidecar 均继续；
 - Hermes 保持始终注入。
 
+### 被拒写入的 LLM 建议
+
+`ops/write_review.py` + sidecar `/v1/review` 可在 `brain.applyOps` 拒绝一条写入后，给一次 target/needs_review 建议（不自动写、不覆盖确定性拒绝）。`route_required` 直接用确定性 route，不调 LLM。
+
 ## 配套脚本
 
 | 脚本 | 作用 |

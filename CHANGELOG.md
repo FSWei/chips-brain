@@ -22,6 +22,7 @@
   - 默认注入 brain，新增 `brain_inject` 工具与 `/brain-inject` 命令；
   - 注入状态按 host 分键，关闭只停注入，不影响整理/审计。
 - 所有新增脚本使用 `BRAIN_ROOT` / 脚本位置推导，不硬编码安装路径。
+- 写入失败后的 LLM 建议：`ops/write_review.py` + sidecar `/v1/review`；只建议，不自动写。
 
 ## 0.2.0 — 2026-11-25
 
