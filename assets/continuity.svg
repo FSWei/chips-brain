@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-labelledby="title desc">
+  <title id="title">Chips Brain · Cross-agent memory</title>
+  <desc id="desc">Four local paths and one dotted path for reviewed cloud handoffs converge on one shared project decision.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".4"><stop stop-color="#101625"/><stop offset="1" stop-color="#15273b"/></linearGradient>
+    <pattern id="dots" width="23" height="23" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1" fill="#92bcdc" opacity=".21"/>
+    </pattern>
+    <radialGradient id="light"><stop stop-color="#2fbdba" stop-opacity=".25"/><stop offset="1" stop-color="#2fbdba" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1200" height="370" rx="26" fill="url(#bg)"/>
+  <rect x="555" width="621" height="370" fill="url(#dots)"/>
+  <circle cx="973" cy="189" r="182" fill="url(#light)"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <g fill="#92ecd6"><path d="M68 69h18v6H68zm0 10h30v6H68z"/><text x="116" y="85" font-weight="bold" font-size="19" letter-spacing="4">CROSS-AGENT MEMORY</text></g>
+    <text x="62" y="205" font-size="90" letter-spacing="-4" font-weight="bold" fill="#f3f9ff">Chips Brain</text>
+    <text x="69" y="270" font-size="30" fill="#bfd0e5">Switch agents. Keep the context.</text>
+  </g>
+  <g stroke-linecap="round" fill="none" stroke-width="4">
+    <path stroke="#7bd1fd" d="M685 61h44c96 0 79 125 191 125h28"/>
+    <path stroke="#a19afd" d="M685 123h58c80 0 80 63 169 63h36"/>
+    <path stroke="#7be3cc" d="M685 186h263"/>
+    <path stroke="#fbb78d" d="M685 249h58c80 0 80-63 169-63h36"/>
+    <path stroke="#adc4df" stroke-dasharray="6 11" d="M685 311h44c96 0 79-125 191-125h28"/>
+  </g>
+  <circle cx="678" cy="61" r="10" fill="#7bd1fd"/><circle cx="678" cy="123" r="10" fill="#a19afd"/>
+  <circle cx="678" cy="186" r="10" fill="#7be3cc"/><circle cx="678" cy="249" r="10" fill="#fbb78d"/>
+  <circle cx="678" cy="311" r="9" fill="#162638" stroke="#adc4df" stroke-width="3"/>
+  <g stroke="#85edd7" stroke-width="2">
+    <rect x="939" y="109" width="149" height="154" rx="20" fill="#143848" transform="rotate(10 1014 186)" opacity=".55"/>
+    <rect x="925" y="109" width="149" height="154" rx="20" fill="#123440"/>
+  </g>
+  <g stroke-linecap="round" stroke-width="7"><path stroke="#7be3cc" d="M954 149h26"/><path stroke="#dff7f4" d="M954 181h88m-88 23h68m-68 23h44"/></g>
+</svg>

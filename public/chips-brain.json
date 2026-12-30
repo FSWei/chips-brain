@@ -1,0 +1,7 @@
+{
+  "project": "chips-brain",
+  "revision": 1,
+  "scope": "public",
+  "decision": "优先打通 Hermes、Codex、DSH、Muse 和 WorkBuddy 的项目记忆交接。复用已有记忆引擎，保留各自原生记忆。",
+  "acceptance": "用一条真实的项目决定验证换端读取、来源和更正。区分工具回读、模型回答和自动同步。"
+}
